@@ -1,0 +1,42 @@
+# Finger-Gesture Brightness Controller -- dependencies
+#
+# Works on 64-bit CPython 3.10 - 3.14.
+#
+#   python -m venv .venv
+#   .venv\Scripts\activate
+#   pip install -r requirements.txt
+#
+# (Or just run setup.bat, which does the above for you.)
+
+# --- hand tracking ---------------------------------------------------------
+# On Python 3.13/3.14 pip installs MediaPipe 1.x, which uses the Tasks API and
+# needs a ~7.5 MB hand-landmark model. The app downloads it automatically on
+# first run and caches it in models/ (see --no-download / --model-path to
+# override). On Python 3.9-3.12 you may instead get MediaPipe 0.10.x, whose
+# model is bundled in the wheel; the app auto-detects and works with either.
+mediapipe>=1.0,<2.0
+
+# --- maths -----------------------------------------------------------------
+# MediaPipe 1.x is compatible with numpy 2.x. (Only the legacy 0.10.x line
+# required numpy<2.)
+numpy>=1.24
+
+# NOTE: OpenCV is intentionally NOT pinned here. MediaPipe already depends on
+# opencv-contrib-python and pip installs it automatically; also listing
+# opencv-python would install a second, conflicting OpenCV build.
+
+# --- brightness control -----------------------------------------------------
+# WMI for built-in laptop panels, DDC/CI (dxva2) for external monitors.
+screen-brightness-control>=0.22.0
+
+# --- Windows-only support libraries ----------------------------------------
+# pywin32 provides pythoncom, needed to initialise COM on the brightness
+# writer thread; without it, WMI writes from that thread fail.
+pywin32>=306 ; sys_platform == "win32"
+wmi>=1.5.1 ; sys_platform == "win32"
+
+# --- optional --------------------------------------------------------------
+# Only needed to build a standalone .exe. On Windows 11 machines with Smart
+# App Control enabled an unsigned .exe is BLOCKED, so the Python launch path
+# (setup.bat + install_autostart.bat) is usually the right choice instead.
+# pyinstaller>=6.0

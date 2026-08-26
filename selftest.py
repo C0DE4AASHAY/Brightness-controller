@@ -1,0 +1,532 @@
+"""
+Gesture-logic self-test:  python main.py --self-test
+
+Drives GestureController with synthetic hand data, so it needs no webcam, no
+MediaPipe and no controllable display. Every check corresponds to one of the
+failure modes the design is meant to prevent, so this is the fastest way to
+confirm a config change did not break the important behaviour.
+
+Run it after editing config.py.
+"""
+
+from __future__ import annotations
+
+import math
+import traceback
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+
+from config import Config
+from gesture_controller import GestureController, GestureState
+from hand_tracker import (
+    HandData,
+    INDEX_PIP,
+    INDEX_TIP,
+    MIDDLE_PIP,
+    MIDDLE_TIP,
+    NUM_LANDMARKS,
+    PINKY_PIP,
+    PINKY_TIP,
+    RING_PIP,
+    RING_TIP,
+    WRIST,
+)
+from lock_gesture import TWO_PI, CircleLockDetector
+
+FRAME_DT = 1.0 / 30.0
+
+
+# ---------------------------------------------------------------------------
+# Synthetic hand
+# ---------------------------------------------------------------------------
+def make_hand(
+    y: float,
+    gap_ratio: float,
+    scale: float = 100.0,
+    x: float = 320.0,
+) -> HandData:
+    """
+    A hand whose thumb and index straddle (x, y) horizontally.
+
+    Because the two tips are placed symmetrically about x, changing `gap_ratio`
+    moves neither the midpoint's x nor its y -- opening and closing the pinch
+    generates no vertical velocity of its own, which keeps the tests honest.
+    """
+    gap = gap_ratio * scale
+    return HandData(
+        detected=True,
+        thumb_tip=np.array([x - gap / 2.0, y], dtype=np.float64),
+        index_tip=np.array([x + gap / 2.0, y], dtype=np.float64),
+        wrist=np.array([x, y + scale], dtype=np.float64),
+        hand_scale=scale,
+        raw_distance=gap,
+        normalized_distance=gap_ratio,
+    )
+
+
+def make_lock_hand(
+    index_tip: Tuple[float, float],
+    scale: float = 120.0,
+    pointing: bool = True,
+) -> HandData:
+    """
+    A hand whose index fingertip sits at `index_tip`, with a landmark set that
+    reads as either a pointing pose (index extended, the others curled) or an
+    open hand (all fingers extended).
+
+    Only the landmarks the lock detector inspects need to be meaningful. Each
+    finger is laid out along the wrist->fingertip ray: an extended finger
+    reaches past its PIP joint, a curled one folds back nearer the wrist. The
+    wrist is parked a fixed offset from the tip, so the pose reads the same
+    wherever the fingertip is on its circle.
+    """
+    tip = np.asarray(index_tip, dtype=np.float64)
+    wrist = tip + np.array([0.0, 3.0 * scale], dtype=np.float64)
+    reach = tip - wrist                       # wrist -> index fingertip
+
+    lm = np.tile(wrist, (NUM_LANDMARKS, 1)).astype(np.float64)
+    lm[WRIST] = wrist
+    lm[INDEX_TIP] = tip
+    lm[INDEX_PIP] = wrist + 0.5 * reach       # tip is farther -> index extended
+
+    for tip_i, pip_i in ((MIDDLE_TIP, MIDDLE_PIP),
+                         (RING_TIP, RING_PIP),
+                         (PINKY_TIP, PINKY_PIP)):
+        if pointing:
+            lm[tip_i] = wrist + 0.30 * reach  # tip nearer the wrist -> curled
+            lm[pip_i] = wrist + 0.55 * reach
+        else:
+            lm[tip_i] = wrist + 0.95 * reach  # tip past the PIP -> extended
+            lm[pip_i] = wrist + 0.60 * reach
+
+    return HandData(
+        detected=True,
+        thumb_tip=wrist,                      # thumb parked; irrelevant here
+        index_tip=tip,
+        wrist=wrist,
+        hand_scale=scale,
+        raw_distance=float(np.linalg.norm(reach)),
+        normalized_distance=0.9,              # neither a pinch nor a spread
+        landmarks=lm,
+    )
+
+
+def circle_path(
+    frames: int, cx: float, cy: float, radius: float, turns: float = 1.0
+) -> List[Tuple[float, float]]:
+    """Points tracing `turns` revolutions of a circle, evenly in angle."""
+    return [
+        (cx + radius * math.cos(turns * TWO_PI * i / (frames - 1)),
+         cy + radius * math.sin(turns * TWO_PI * i / (frames - 1)))
+        for i in range(frames)
+    ]
+
+
+class Harness:
+    """Feeds frames to a GestureController and integrates the brightness."""
+
+    def __init__(self, config: Optional[Config] = None):
+        self.config = config or Config()
+        self.config.validate()
+        self.gesture = GestureController(self.config)
+        self.brightness = 50.0
+        self.clock = 0.0
+        self.sets: List[float] = []
+        self.states: List[GestureState] = []
+        self.last = None
+
+    def step(self, hand: HandData):
+        self.clock += FRAME_DT
+        result = self.gesture.update(hand, FRAME_DT, self.clock)
+
+        if result.brightness_set is not None:
+            self.sets.append(result.brightness_set)
+            self.brightness = result.brightness_set
+        self.brightness = min(
+            self.config.max_brightness,
+            max(self.config.min_brightness,
+                self.brightness + result.brightness_delta),
+        )
+        self.states.append(result.state)
+        self.last = result
+        return result
+
+    # -- convenience --------------------------------------------------------
+    def still(self, frames: int, y: float, gap_ratio: float,
+              scale: float = 100.0):
+        for _ in range(frames):
+            self.step(make_hand(y, gap_ratio, scale))
+        return self.brightness
+
+    def glide(self, frames: int, y0: float, dy: float, gap_ratio: float,
+              scale: float = 100.0):
+        """Move the pinch by `dy` pixels per frame."""
+        y = y0
+        for _ in range(frames):
+            self.step(make_hand(y, gap_ratio, scale))
+            y += dy
+        return self.brightness
+
+    def blind(self, frames: int):
+        for _ in range(frames):
+            self.step(HandData.none())
+        return self.brightness
+
+    def arm(self, y: float = 240.0, gap_ratio: float = 0.20,
+            scale: float = 100.0, frames: int = 12):
+        """
+        Hold a pinch long enough for it to start controlling brightness.
+
+        A stationary armed pinch settles into NO_MOVEMENT rather than staying
+        in CONTROLLING -- that is the design working, not a failure -- so both
+        count as armed.
+        """
+        self.still(frames, y, gap_ratio, scale)
+        assert self.gesture.state in (
+            GestureState.CONTROLLING, GestureState.NO_MOVEMENT), (
+            f"expected an armed state after {frames} pinched frames, "
+            f"got {self.gesture.state}")
+        return self.brightness
+
+
+# ---------------------------------------------------------------------------
+# Checks -- one per documented failure mode
+# ---------------------------------------------------------------------------
+def check_stationary_does_nothing() -> str:
+    """Bug 1: brightness must not drift while the fingers are held still."""
+    h = Harness()
+    before = h.arm()
+    after = h.still(120, 240.0, 0.20)   # 4 seconds of a perfectly still pinch
+    assert h.gesture.state in (
+        GestureState.CONTROLLING, GestureState.NO_MOVEMENT)
+    assert after == before, f"drifted {after - before:+.4f}% while stationary"
+    return "0.000% drift over 4s of stationary pinch"
+
+
+def check_jitter_is_ignored() -> str:
+    """Bug 2: 1-pixel tracking jitter must not move the brightness."""
+    h = Harness()
+    before = h.arm()
+    for i in range(120):
+        h.step(make_hand(240.0 + (i % 2), 0.20))
+    drift = h.brightness - before
+    assert abs(drift) < 1.0, f"jitter moved brightness by {drift:+.3f}%"
+    return f"{drift:+.4f}% over 4s of +/-1px jitter"
+
+
+def check_pinch_hysteresis() -> str:
+    """Bug 3: a distance between the two thresholds must not flip the state."""
+    cfg = Config()
+    mid_low = cfg.pinch_start_threshold + 0.03    # 0.35 -- above start
+    mid_high = cfg.pinch_release_threshold - 0.03  # 0.45 -- below release
+
+    # Starting open, oscillating in the gap must never latch a pinch.
+    h = Harness()
+    for i in range(60):
+        h.step(make_hand(240.0, mid_low if i % 2 else mid_high))
+    assert all(s is GestureState.IDLE for s in h.states), \
+        "pinch latched from noise inside the hysteresis band"
+
+    # Starting pinched, the same oscillation must never release it.
+    h2 = Harness()
+    h2.arm()
+    for i in range(60):
+        result = h2.step(make_hand(240.0, mid_low if i % 2 else mid_high))
+        assert result.pinch_active, "pinch released inside the hysteresis band"
+    return (f"stable across 60 frames oscillating "
+            f"{mid_low:.2f}<->{mid_high:.2f}")
+
+
+def check_depth_change_is_ignored() -> str:
+    """Bug 4: moving the hand toward the camera must not change brightness."""
+    h = Harness()
+    before = h.arm()
+    scale = 100.0
+    y = 240.0
+    for _ in range(20):
+        scale *= 1.10   # apparent size grows 10% per frame == fast approach
+        y -= 2.0        # plus the perspective drift that comes with it
+        h.step(make_hand(y, 0.20, scale))
+    drift = h.brightness - before
+    assert abs(drift) < 0.5, f"depth motion changed brightness by {drift:+.3f}%"
+    return f"{drift:+.4f}% while the hand approached the camera"
+
+
+def check_hand_loss_stops_everything() -> str:
+    """Bug 5: losing the hand must stop the change instantly, not coast."""
+    h = Harness()
+    h.arm()
+    h.glide(20, 240.0, -3.0, 0.20)
+    at_loss = h.brightness
+    assert at_loss > 50.0, "upward motion should have raised brightness first"
+
+    after = h.blind(30)
+    assert after == at_loss, f"brightness coasted {after - at_loss:+.3f}% "\
+                             "after the hand disappeared"
+    assert h.gesture.state is GestureState.IDLE, \
+        f"expected IDLE after hand loss, got {h.gesture.state}"
+    return f"froze at {at_loss:.2f}% and reset to IDLE"
+
+
+def check_rate_is_limited() -> str:
+    """Bug 6: a violent movement must not produce a violent jump."""
+    cfg = Config()
+    h = Harness(cfg)
+    before = h.arm()
+    frames = 10
+    h.glide(frames, 240.0, -40.0, 0.20)   # ~12 hand-lengths/sec
+    change = h.brightness - before
+    ceiling = cfg.max_brightness_rate * frames * FRAME_DT + 1e-6
+    assert change <= ceiling, \
+        f"changed {change:.2f}% in {frames} frames, ceiling is {ceiling:.2f}%"
+    assert change > 0.0, "fast motion produced no change at all"
+    return f"{change:.2f}% in {frames * FRAME_DT:.2f}s (cap {ceiling:.2f}%)"
+
+
+def check_no_oscillation_at_rest() -> str:
+    """Bug 7: after a move ends, the value must settle, not hunt."""
+    h = Harness()
+    h.arm()
+    h.glide(20, 240.0, -3.0, 0.20)
+    settled = h.still(60, h_final_y(240.0, -3.0, 20), 0.20)
+    tail = h.still(60, h_final_y(240.0, -3.0, 20), 0.20)
+    assert tail == settled, f"value moved {tail - settled:+.4f}% after settling"
+    assert h.gesture.state is GestureState.NO_MOVEMENT, \
+        f"expected NO_MOVEMENT once still, got {h.gesture.state}"
+    return f"settled at {settled:.2f}% and stayed there"
+
+
+def h_final_y(y0: float, dy: float, frames: int) -> float:
+    return y0 + dy * frames
+
+
+def check_scale_invariance() -> str:
+    """Bug 8: a small hand and a large hand must behave the same."""
+    results = {}
+    for scale, step in ((50.0, 1.5), (100.0, 3.0), (200.0, 6.0)):
+        h = Harness()
+        before = h.arm(scale=scale)
+        h.glide(30, 240.0, -step, 0.20, scale)
+        results[scale] = h.brightness - before
+
+    values = list(results.values())
+    spread = max(values) - min(values)
+    assert min(values) > 5.0, f"gesture barely registered: {results}"
+    assert spread < 0.05 * max(values), \
+        f"results differ across hand sizes: {results}"
+    return " ".join(f"scale{int(s)}={v:+.2f}%" for s, v in results.items())
+
+
+def check_dwell_time_blocks_accidents() -> str:
+    """Bug 9: a brief accidental pinch must not change anything."""
+    cfg = Config()
+    h = Harness(cfg)
+    before = h.brightness
+
+    brief = max(1, int(cfg.pinch_hold_time / FRAME_DT) - 2)
+    y = 240.0
+    for _ in range(brief):
+        h.step(make_hand(y, 0.20))
+        y -= 6.0            # moving fast the whole time
+    h.still(10, y, 0.90)    # fingers open again
+
+    assert h.brightness == before, \
+        f"accidental {brief}-frame pinch changed brightness by " \
+        f"{h.brightness - before:+.3f}%"
+    return f"{brief} pinched frames with fast motion -> 0.000% change"
+
+
+def check_direction_and_invert() -> str:
+    """Bug 10: up brightens, down dims, and --invert reverses both."""
+    up = Harness()
+    up.arm()
+    up.glide(30, 240.0, -3.0, 0.20)
+    assert up.brightness > 50.0, "moving up did not brighten"
+
+    down = Harness()
+    down.arm()
+    down.glide(30, 240.0, +3.0, 0.20)
+    assert down.brightness < 50.0, "moving down did not dim"
+
+    inverted_cfg = Config()
+    inverted_cfg.invert_direction = True
+    inv = Harness(inverted_cfg)
+    inv.arm()
+    inv.glide(30, 240.0, -3.0, 0.20)
+    assert inv.brightness < 50.0, "INVERT_DIRECTION did not reverse the axis"
+
+    return (f"up={up.brightness:.1f}% down={down.brightness:.1f}% "
+            f"inverted-up={inv.brightness:.1f}%")
+
+
+def check_spread_fires_once() -> str:
+    """Max separation snaps to bright exactly once, and re-arms after release."""
+    cfg = Config()
+    h = Harness(cfg)
+    h.brightness = 30.0
+
+    h.still(90, 240.0, 1.40)         # 3 seconds held wide open
+    assert len(h.sets) == 1, f"spread fired {len(h.sets)} times, expected 1"
+    assert h.sets[0] == cfg.spread_brightness
+    assert h.brightness == cfg.spread_brightness
+
+    h.still(15, 240.0, 0.60)         # below release -> latch re-arms
+    h.still(30, 240.0, 1.40)         # spread again
+    assert len(h.sets) == 2, f"expected 2 total triggers, got {len(h.sets)}"
+    return "1 trigger per spread, re-armed after release"
+
+
+def check_unpinched_movement_is_ignored() -> str:
+    """Waving an open hand around must never touch the brightness."""
+    h = Harness()
+    before = h.brightness
+    y = 120.0
+    for i in range(120):
+        h.step(make_hand(y, 0.90))
+        y += 8.0 if (i // 20) % 2 == 0 else -8.0
+    assert h.brightness == before, \
+        f"open-hand movement changed brightness by {h.brightness - before:+.3f}%"
+    assert all(s is GestureState.IDLE for s in h.states)
+    return "0.000% while waving an unpinched hand"
+
+
+def check_config_validation() -> str:
+    """Bad threshold ordering must be rejected at startup, not tolerated."""
+    cfg = Config()
+    cfg.pinch_start_threshold = 0.60
+    cfg.pinch_release_threshold = 0.40
+    try:
+        cfg.validate()
+    except ValueError:
+        return "inverted pinch thresholds rejected"
+    raise AssertionError("validate() accepted an inverted hysteresis band")
+
+
+def _run_lock(det: CircleLockDetector, points, scale: float,
+              pointing: bool = True) -> int:
+    """Feed a fingertip path through the detector; return the trigger count."""
+    now = 0.0
+    triggers = 0
+    for x, y in points:
+        result = det.update(make_lock_hand((x, y), scale, pointing), now)
+        triggers += int(result.triggered)
+        now += FRAME_DT
+    return triggers
+
+
+def check_circle_locks_once() -> str:
+    """Lock 1: a full index-finger circle fires the lock exactly once."""
+    cfg = Config()
+    det = CircleLockDetector(cfg)
+    scale = 120.0
+    pts = circle_path(40, 320.0, 240.0, radius=0.5 * scale, turns=1.0)
+    triggers = _run_lock(det, pts, scale)
+    assert triggers == 1, f"expected exactly one lock, got {triggers}"
+    return "one full circle -> exactly one lock"
+
+
+def check_wave_does_not_lock() -> str:
+    """Lock 2: a back-and-forth wave must never lock (roundness gate)."""
+    cfg = Config()
+    det = CircleLockDetector(cfg)
+    scale = 120.0
+    amp = 0.6 * scale
+    pts = [(320.0 + amp * math.sin(TWO_PI * i / 15.0), 240.0)
+           for i in range(150)]      # 5 s of side-to-side waving
+    triggers = _run_lock(det, pts, scale)
+    assert triggers == 0, f"a wave locked the screen {triggers} time(s)"
+    return "5s of waving -> no lock"
+
+
+def check_open_hand_circle_ignored() -> str:
+    """Lock 3: only a pointing hand arms the gesture, not an open one."""
+    cfg = Config()
+    det = CircleLockDetector(cfg)
+    scale = 120.0
+    pts = circle_path(60, 320.0, 240.0, radius=0.5 * scale, turns=1.5)
+    triggers = _run_lock(det, pts, scale, pointing=False)
+    assert triggers == 0, "an open hand drawing a circle should not lock"
+    return "open-hand circle -> no lock (pointing gate)"
+
+
+def check_tiny_circle_ignored() -> str:
+    """Lock 4: a circle smaller than the radius gate must not lock."""
+    cfg = Config()
+    det = CircleLockDetector(cfg)
+    scale = 120.0
+    # Radius 0.15 hand-lengths, well under LOCK_CIRCLE_MIN_RADIUS (0.35).
+    pts = circle_path(60, 320.0, 240.0, radius=0.15 * scale, turns=2.0)
+    triggers = _run_lock(det, pts, scale)
+    assert triggers == 0, "a tiny nervous circle should not lock"
+    return "sub-threshold circle -> no lock (radius gate)"
+
+
+def check_lock_can_be_disabled() -> str:
+    """Lock 5: with the gesture disabled, even a clean circle does nothing."""
+    cfg = Config()
+    cfg.lock_gesture_enabled = False
+    det = CircleLockDetector(cfg)
+    scale = 120.0
+    pts = circle_path(60, 320.0, 240.0, radius=0.5 * scale, turns=2.0)
+    triggers = _run_lock(det, pts, scale)
+    assert triggers == 0, "disabled lock gesture still fired"
+    return "disabled -> no lock on a clean circle"
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
+    ("Bug 1  stationary fingers -> no change", check_stationary_does_nothing),
+    ("Bug 2  tracking jitter -> no change", check_jitter_is_ignored),
+    ("Bug 3  pinch hysteresis holds", check_pinch_hysteresis),
+    ("Bug 4  depth motion -> no change", check_depth_change_is_ignored),
+    ("Bug 5  hand lost -> instant stop", check_hand_loss_stops_everything),
+    ("Bug 6  change rate is capped", check_rate_is_limited),
+    ("Bug 7  settles without oscillating", check_no_oscillation_at_rest),
+    ("Bug 8  identical across hand sizes", check_scale_invariance),
+    ("Bug 9  dwell time blocks accidents", check_dwell_time_blocks_accidents),
+    ("Bug 10 direction + invert", check_direction_and_invert),
+    ("Spread gesture fires once", check_spread_fires_once),
+    ("Open-hand movement ignored", check_unpinched_movement_is_ignored),
+    ("Config validation", check_config_validation),
+)
+
+
+def run_self_test() -> int:
+    """Returns a process exit code: 0 = all good."""
+    print()
+    print("Gesture logic self-test")
+    print("=" * 72)
+
+    failures = 0
+    for name, check in CHECKS:
+        try:
+            detail = check()
+        except AssertionError as exc:
+            failures += 1
+            print(f"  FAIL  {name}")
+            print(f"        {exc}")
+        except Exception:
+            failures += 1
+            print(f"  ERROR {name}")
+            for line in traceback.format_exc().splitlines():
+                print(f"        {line}")
+        else:
+            print(f"  PASS  {name}")
+            print(f"        {detail}")
+
+    print("=" * 72)
+    total = len(CHECKS)
+    if failures:
+        print(f"  {total - failures}/{total} passed, {failures} FAILED")
+        print()
+        return 1
+    print(f"  {total}/{total} passed")
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_self_test())
