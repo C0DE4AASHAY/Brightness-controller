@@ -1,0 +1,43 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv-test/Scripts/python.exe -m pip install --dry-run pyinstaller)",
+      "Bash(.venv-test/Scripts/python.exe -m compileall -q main.py config.py hand_tracker.py)",
+      "Bash(.venv-test/Scripts/python.exe main.py --self-test)",
+      "Bash(.venv-test/Scripts/python.exe main.py --check --dry-run)",
+      "Bash(.venv-test/Scripts/python.exe main.py --stop)",
+      "Bash(.venv-test/Scripts/python.exe main.py --help)",
+      "Bash(rm -f \"C:\\\\Users\\\\kashy\\\\AppData\\\\Local\\\\FingerBrightness\\\\stop.flag\" && echo \"cleaned stale stop flag\")",
+      "Bash(.venv-test/Scripts/python.exe -m pip install pyinstaller)",
+      "Bash(rm -rf build dist)",
+      "Bash(.venv-test/Scripts/python.exe -m PyInstaller --noconfirm --clean finger_brightness.spec)",
+      "Bash(echo \"BUILD EXIT=$?\")",
+      "Bash(rm -f check.log)",
+      "Bash(./dist/FingerBrightness.exe --check --dry-run --log-file check.log)",
+      "Bash(echo \"EXE EXIT=$?\")",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c \"dist\\\\FingerBrightness.exe --check --dry-run --log-file check.log\")",
+      "Bash(MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -Command ' *)",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c \".venv-test\\\\Scripts\\\\pythonw.exe main.py --check --dry-run --log-file check.log\")",
+      "Bash(echo \"pythonw EXIT=$?\")",
+      "Bash(rm -rf .venv)",
+      "Bash(python -m venv .venv)",
+      "Bash(.venv/Scripts/python.exe -m pip install --upgrade pip -q)",
+      "Bash(.venv/Scripts/python.exe -m pip install -r requirements.txt)",
+      "Bash(echo \"VENV BUILD EXIT=$?\")",
+      "Bash(.venv/Scripts/python.exe main.py --check --log-file check.log)",
+      "Bash(echo \"CHECK EXIT=$?\")",
+      "Bash(.venv/Scripts/pythonw.exe main.py --check --log-file checkw.log)",
+      "Bash(echo \"PYTHONW CHECK EXIT=$?\")",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c 'schtasks /Create /TN FingerBrightness /TR \"\\\\\"C:\\\\Users\\\\kashy\\\\Desktop\\\\finger_brightness\\\\.venv\\\\Scripts\\\\pythonw.exe\\\\\" \\\\\"C:\\\\Users\\\\kashy\\\\Desktop\\\\finger_brightness\\\\main.py\\\\\" --background\" /SC ONLOGON /RL LIMITED /F')",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c 'schtasks /Query /TN FingerBrightness /V /FO LIST')",
+      "Bash(powershell -NoProfile -ExecutionPolicy Bypass -File register_task.ps1)",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c 'schtasks /Create /TN FingerBrightness /TR \"C:\\\\Users\\\\kashy\\\\Desktop\\\\finger_brightness\\\\.venv\\\\Scripts\\\\pythonw.exe C:\\\\Users\\\\kashy\\\\Desktop\\\\finger_brightness\\\\main.py --background\" /SC ONLOGON /RL LIMITED /F')",
+      "Bash(echo \"SCHTASKS EXIT=$?\")",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c _register.bat)",
+      "Bash(MSYS_NO_PATHCONV=1 cmd.exe /c 'C:\\\\Users\\\\kashy\\\\Desktop\\\\finger_brightness\\\\_register.bat')",
+      "Bash(powershell -NoProfile -Command '$s=\\(New-Object -ComObject WScript.Shell\\).CreateShortcut\\(\\(Join-Path \\([Environment]::GetFolderPath\\('\\\\''Startup'\\\\''\\)\\) '\\\\''FingerBrightness.lnk'\\\\''\\)\\); '\\\\''Exists  : '\\\\'' + \\(Test-Path $s.FullName\\); '\\\\''Target  : '\\\\'' + $s.TargetPath; '\\\\''Args    : '\\\\'' + $s.Arguments; '\\\\''WorkDir : '\\\\'' + $s.WorkingDirectory; '\\\\''PywReal : '\\\\'' + \\(Test-Path $s.TargetPath\\)')",
+      "Bash(powershell -NoProfile -Command \"Test-Path \\(Join-Path \\([Environment]::GetFolderPath\\('Startup'\\)\\) 'FingerBrightness.lnk'\\)\")",
+      "Bash(grep -vE \"__pycache__|\\\\.venv$\")"
+    ]
+  }
+}
