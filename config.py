@@ -93,16 +93,16 @@ SPREAD_HOLD_TIME = 0.25         # seconds the spread must be held.
 SPREAD_BRIGHTNESS = 100         # Brightness to snap to.
 
 # ---------------------------------------------------------------------------
-# "DRAW A CIRCLE" GESTURE  -> lock the workstation (Windows LockWorkStation).
+# "SWIPE TO LOCK" GESTURE  ->  lock the workstation (Windows LockWorkStation).
 # ---------------------------------------------------------------------------
-# Point with your index finger and draw a circle ("0") in the air to lock the
+# Point with your index finger and swipe horizontally in the air to lock the
 # screen. Fully independent of the brightness gestures -- see lock_gesture.py.
 LOCK_GESTURE_ENABLED = True      # Toggle at runtime with 'l', or --no-lock-gesture.
 LOCK_REQUIRE_POINTING = True     # Only detect while the hand is an index point.
-LOCK_CIRCLE_TURNS = 0.9          # Turns the fingertip must sweep (1.0 = a full 360).
-LOCK_CIRCLE_MIN_RADIUS = 0.35    # Circle radius / hand length. Rejects tiny jitter.
-LOCK_CIRCLE_WINDOW = 2.5         # Seconds the circle must be completed within.
-LOCK_CIRCLE_COOLDOWN = 3.0       # Seconds the gesture is ignored after it fires.
+LOCK_LINE_MIN_LENGTH = 0.8       # Min horizontal travel in hand-lengths to trigger.
+LOCK_LINE_MAX_VERTICAL_RATIO = 0.35  # Max |vertical| / horizontal. Rejects non-straight.
+LOCK_LINE_WINDOW = 1.5           # Seconds the swipe must be completed within.
+LOCK_LINE_COOLDOWN = 3.0         # Seconds the gesture is ignored after it fires.
 
 # ---------------------------------------------------------------------------
 # MOVEMENT -> BRIGHTNESS
@@ -217,13 +217,13 @@ class Config:
     spread_hold_time: float = SPREAD_HOLD_TIME
     spread_brightness: float = SPREAD_BRIGHTNESS
 
-    # Lock gesture (draw a circle -> lock the screen)
+    # Lock gesture (swipe horizontally -> lock the screen)
     lock_gesture_enabled: bool = LOCK_GESTURE_ENABLED
     lock_require_pointing: bool = LOCK_REQUIRE_POINTING
-    lock_circle_turns: float = LOCK_CIRCLE_TURNS
-    lock_circle_min_radius: float = LOCK_CIRCLE_MIN_RADIUS
-    lock_circle_window: float = LOCK_CIRCLE_WINDOW
-    lock_circle_cooldown: float = LOCK_CIRCLE_COOLDOWN
+    lock_line_min_length: float = LOCK_LINE_MIN_LENGTH
+    lock_line_max_vertical_ratio: float = LOCK_LINE_MAX_VERTICAL_RATIO
+    lock_line_window: float = LOCK_LINE_WINDOW
+    lock_line_cooldown: float = LOCK_LINE_COOLDOWN
 
     # Movement mapping
     control_axis: str = CONTROL_AXIS
@@ -312,14 +312,14 @@ class Config:
             errors.append("PROCESS_WIDTH below 160 breaks hand detection.")
         if self.min_delta_time <= 0 or self.max_delta_time <= self.min_delta_time:
             errors.append("Require 0 < MIN_DELTA_TIME < MAX_DELTA_TIME.")
-        if self.lock_circle_turns <= 0:
-            errors.append("LOCK_CIRCLE_TURNS must be > 0.")
-        if self.lock_circle_min_radius < 0:
-            errors.append("LOCK_CIRCLE_MIN_RADIUS must be >= 0.")
-        if self.lock_circle_window <= 0:
-            errors.append("LOCK_CIRCLE_WINDOW must be > 0.")
-        if self.lock_circle_cooldown < 0:
-            errors.append("LOCK_CIRCLE_COOLDOWN must be >= 0.")
+        if self.lock_line_min_length <= 0:
+            errors.append("LOCK_LINE_MIN_LENGTH must be > 0.")
+        if self.lock_line_max_vertical_ratio <= 0:
+            errors.append("LOCK_LINE_MAX_VERTICAL_RATIO must be > 0.")
+        if self.lock_line_window <= 0:
+            errors.append("LOCK_LINE_WINDOW must be > 0.")
+        if self.lock_line_cooldown < 0:
+            errors.append("LOCK_LINE_COOLDOWN must be >= 0.")
 
         if errors:
             raise ValueError(

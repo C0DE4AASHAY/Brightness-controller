@@ -32,7 +32,7 @@ from hand_tracker import (
     RING_TIP,
     WRIST,
 )
-from lock_gesture import TWO_PI, CircleLockDetector
+from lock_gesture import LineLockDetector
 
 FRAME_DT = 1.0 / 30.0
 
@@ -79,7 +79,7 @@ def make_lock_hand(
     finger is laid out along the wrist->fingertip ray: an extended finger
     reaches past its PIP joint, a curled one folds back nearer the wrist. The
     wrist is parked a fixed offset from the tip, so the pose reads the same
-    wherever the fingertip is on its circle.
+    wherever the fingertip is on its path.
     """
     tip = np.asarray(index_tip, dtype=np.float64)
     wrist = tip + np.array([0.0, 3.0 * scale], dtype=np.float64)
@@ -112,13 +112,22 @@ def make_lock_hand(
     )
 
 
-def circle_path(
-    frames: int, cx: float, cy: float, radius: float, turns: float = 1.0
+def horizontal_swipe_path(
+    frames: int, x_start: float, y: float, x_end: float,
 ) -> List[Tuple[float, float]]:
-    """Points tracing `turns` revolutions of a circle, evenly in angle."""
+    """Points tracing a straight horizontal line from x_start to x_end."""
     return [
-        (cx + radius * math.cos(turns * TWO_PI * i / (frames - 1)),
-         cy + radius * math.sin(turns * TWO_PI * i / (frames - 1)))
+        (x_start + (x_end - x_start) * i / max(1, frames - 1), y)
+        for i in range(frames)
+    ]
+
+
+def vertical_swipe_path(
+    frames: int, x: float, y_start: float, y_end: float,
+) -> List[Tuple[float, float]]:
+    """Points tracing a straight vertical line from y_start to y_end."""
+    return [
+        (x, y_start + (y_end - y_start) * i / max(1, frames - 1))
         for i in range(frames)
     ]
 
@@ -229,7 +238,7 @@ def check_pinch_hysteresis() -> str:
         "pinch latched from noise inside the hysteresis band"
 
     # Starting pinched, the same oscillation must never release it.
-    h2 = Harness()
+    h2 = Harness(cfg)
     h2.arm()
     for i in range(60):
         result = h2.step(make_hand(240.0, mid_low if i % 2 else mid_high))
@@ -403,7 +412,7 @@ def check_config_validation() -> str:
     raise AssertionError("validate() accepted an inverted hysteresis band")
 
 
-def _run_lock(det: CircleLockDetector, points, scale: float,
+def _run_lock(det: LineLockDetector, points, scale: float,
               pointing: bool = True) -> int:
     """Feed a fingertip path through the detector; return the trigger count."""
     now = 0.0
@@ -415,63 +424,87 @@ def _run_lock(det: CircleLockDetector, points, scale: float,
     return triggers
 
 
-def check_circle_locks_once() -> str:
-    """Lock 1: a full index-finger circle fires the lock exactly once."""
+def check_swipe_locks_once() -> str:
+    """Lock 1: a full horizontal swipe fires the lock exactly once."""
     cfg = Config()
-    det = CircleLockDetector(cfg)
+    det = LineLockDetector(cfg)
     scale = 120.0
-    pts = circle_path(40, 320.0, 240.0, radius=0.5 * scale, turns=1.0)
+    # Swipe 1.2 hand-lengths to the right (well above min_length of 0.8)
+    x_start = 320.0 - 0.6 * scale
+    x_end = 320.0 + 0.6 * scale
+    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
     triggers = _run_lock(det, pts, scale)
     assert triggers == 1, f"expected exactly one lock, got {triggers}"
-    return "one full circle -> exactly one lock"
+    return "one full swipe -> exactly one lock"
 
 
-def check_wave_does_not_lock() -> str:
-    """Lock 2: a back-and-forth wave must never lock (roundness gate)."""
+def check_vertical_does_not_lock() -> str:
+    """Lock 2: a vertical swipe must never lock (straightness gate)."""
     cfg = Config()
-    det = CircleLockDetector(cfg)
+    det = LineLockDetector(cfg)
     scale = 120.0
-    amp = 0.6 * scale
-    pts = [(320.0 + amp * math.sin(TWO_PI * i / 15.0), 240.0)
-           for i in range(150)]      # 5 s of side-to-side waving
+    # Vertical motion covers 1.5 hand-lengths but no horizontal travel
+    pts = vertical_swipe_path(40, 320.0, 240.0 - 0.75 * scale,
+                              240.0 + 0.75 * scale)
     triggers = _run_lock(det, pts, scale)
-    assert triggers == 0, f"a wave locked the screen {triggers} time(s)"
-    return "5s of waving -> no lock"
+    assert triggers == 0, f"a vertical swipe locked the screen {triggers} time(s)"
+    return "vertical swipe -> no lock (straightness gate)"
 
 
-def check_open_hand_circle_ignored() -> str:
+def check_open_hand_swipe_ignored() -> str:
     """Lock 3: only a pointing hand arms the gesture, not an open one."""
     cfg = Config()
-    det = CircleLockDetector(cfg)
+    det = LineLockDetector(cfg)
     scale = 120.0
-    pts = circle_path(60, 320.0, 240.0, radius=0.5 * scale, turns=1.5)
+    x_start = 320.0 - 0.6 * scale
+    x_end = 320.0 + 0.6 * scale
+    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
     triggers = _run_lock(det, pts, scale, pointing=False)
-    assert triggers == 0, "an open hand drawing a circle should not lock"
-    return "open-hand circle -> no lock (pointing gate)"
+    assert triggers == 0, "an open hand swiping should not lock"
+    return "open-hand swipe -> no lock (pointing gate)"
 
 
-def check_tiny_circle_ignored() -> str:
-    """Lock 4: a circle smaller than the radius gate must not lock."""
+def check_short_swipe_ignored() -> str:
+    """Lock 4: a swipe shorter than the length gate must not lock."""
     cfg = Config()
-    det = CircleLockDetector(cfg)
+    det = LineLockDetector(cfg)
     scale = 120.0
-    # Radius 0.15 hand-lengths, well under LOCK_CIRCLE_MIN_RADIUS (0.35).
-    pts = circle_path(60, 320.0, 240.0, radius=0.15 * scale, turns=2.0)
+    # Swipe only 0.3 hand-lengths, well under min_length of 0.8
+    x_start = 320.0 - 0.15 * scale
+    x_end = 320.0 + 0.15 * scale
+    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
     triggers = _run_lock(det, pts, scale)
-    assert triggers == 0, "a tiny nervous circle should not lock"
-    return "sub-threshold circle -> no lock (radius gate)"
+    assert triggers == 0, "a short swipe should not lock"
+    return "sub-threshold swipe -> no lock (length gate)"
 
 
 def check_lock_can_be_disabled() -> str:
-    """Lock 5: with the gesture disabled, even a clean circle does nothing."""
+    """Lock 5: with the gesture disabled, even a clean swipe does nothing."""
     cfg = Config()
     cfg.lock_gesture_enabled = False
-    det = CircleLockDetector(cfg)
+    det = LineLockDetector(cfg)
     scale = 120.0
-    pts = circle_path(60, 320.0, 240.0, radius=0.5 * scale, turns=2.0)
+    x_start = 320.0 - 0.6 * scale
+    x_end = 320.0 + 0.6 * scale
+    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
     triggers = _run_lock(det, pts, scale)
     assert triggers == 0, "disabled lock gesture still fired"
-    return "disabled -> no lock on a clean circle"
+    return "disabled -> no lock on a clean swipe"
+
+
+def check_diagonal_does_not_lock() -> str:
+    """Lock 6: a diagonal swipe has too much vertical deviation to lock."""
+    cfg = Config()
+    det = LineLockDetector(cfg)
+    scale = 120.0
+    # 45-degree diagonal: equal horizontal and vertical travel
+    pts = [
+        (320.0 + 1.2 * scale * i / 39, 240.0 + 1.2 * scale * i / 39)
+        for i in range(40)
+    ]
+    triggers = _run_lock(det, pts, scale)
+    assert triggers == 0, f"a diagonal swipe locked the screen {triggers} time(s)"
+    return "diagonal swipe -> no lock (straightness gate)"
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +524,12 @@ CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
     ("Spread gesture fires once", check_spread_fires_once),
     ("Open-hand movement ignored", check_unpinched_movement_is_ignored),
     ("Config validation", check_config_validation),
+    ("Lock 1  swipe locks once", check_swipe_locks_once),
+    ("Lock 2  vertical swipe ignored", check_vertical_does_not_lock),
+    ("Lock 3  open-hand swipe ignored", check_open_hand_swipe_ignored),
+    ("Lock 4  short swipe ignored", check_short_swipe_ignored),
+    ("Lock 5  disabled lock ignored", check_lock_can_be_disabled),
+    ("Lock 6  diagonal swipe ignored", check_diagonal_does_not_lock),
 )
 
 

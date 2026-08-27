@@ -42,7 +42,7 @@ from camera import Camera, CameraError
 from config import Config
 from gesture_controller import GestureController, GestureResult
 from hand_tracker import HandData, HandTracker
-from lock_gesture import CircleLockDetector, LockGestureResult, lock_workstation
+from lock_gesture import LineLockDetector, LockGestureResult, lock_workstation
 from ui import FPSCounter, UIRenderer
 
 log = logging.getLogger("finger_brightness")
@@ -175,7 +175,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gest.add_argument("--no-spread-gesture", action="store_true",
                       help="disable the 'max spread jumps to bright' gesture")
     gest.add_argument("--no-lock-gesture", action="store_true",
-                      help="disable the 'draw a circle to lock the screen' "
+                      help="disable the 'swipe to lock the screen' "
                            "gesture")
 
     out = parser.add_argument_group("brightness")
@@ -278,7 +278,7 @@ class Application:
         self.tracker: Optional[HandTracker] = None
         self.brightness: Optional[BrightnessController] = None
         self.gesture = GestureController(config)
-        self.locker = CircleLockDetector(config)
+        self.locker = LineLockDetector(config)
         self.ui = UIRenderer(config)
         self.fps = FPSCounter(config.fps_average_window)
         self._window_open = False
@@ -306,8 +306,8 @@ class Application:
                 "Press q" if self.config.show_ui else "Press q or Ctrl+C",
             )
         if self.config.lock_gesture_enabled:
-            log.info("Lock gesture on: point your index finger and draw a "
-                     "circle in the air to lock the screen.")
+            log.info("Lock gesture on: point your index finger and swipe "
+                     "horizontally to lock the screen.")
         if self.config.debug_mode:
             log.debug("Active configuration:\n%s", self.config.describe())
 
@@ -416,7 +416,7 @@ class Application:
         """
         self.gesture.reset(hard=True)
         ok = lock_workstation()
-        log.info("Circle gesture recognised -> workstation lock %s",
+        log.info("Swipe gesture recognised -> workstation lock %s",
                  "issued" if ok else "unavailable")
 
     def _handle_no_frame(self, dt: float) -> None:

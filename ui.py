@@ -172,12 +172,12 @@ class UIRenderer:
         self, frame: np.ndarray, hand: HandData, lock: Optional[LockGestureResult]
     ) -> None:
         """
-        Circle-to-lock feedback around the pointing fingertip.
+        Swipe-to-lock feedback near the pointing fingertip.
 
-        A ring fills as the fingertip winds around its path centre; when it
-        completes, the screen locks. Nothing is drawn unless the hand is
-        currently in a pointing pose, so it stays out of the way during normal
-        brightness control.
+        A horizontal progress bar fills as the fingertip sweeps sideways;
+        when it completes, the screen locks. Nothing is drawn unless the hand
+        is currently in a pointing pose, so it stays out of the way during
+        normal brightness control.
         """
         if lock is None or not lock.pointing:
             return
@@ -185,12 +185,25 @@ class UIRenderer:
         tip = _pt(hand.index_tip)
         color = RED if lock.progress >= 1.0 else AMBER
 
-        cv2.circle(frame, tip, 15, DARK, 1, cv2.LINE_AA)
+        # Horizontal progress bar below the fingertip
+        bar_w = 60
+        bar_h = 8
+        bar_x = tip[0] - bar_w // 2
+        bar_y = tip[1] + 20
+
+        # Background
+        cv2.rectangle(frame, (bar_x, bar_y),
+                      (bar_x + bar_w, bar_y + bar_h), DARK, -1)
+        # Filled portion
         if lock.progress > 0.0:
-            self._draw_arc(frame, tip, 15, lock.progress, color)
-        if lock.center is not None:
-            cv2.drawMarker(frame, _pt(lock.center), color, cv2.MARKER_CROSS,
-                           12, 1, cv2.LINE_AA)
+            fill_w = int(bar_w * max(0.0, min(1.0, lock.progress)))
+            if fill_w > 0:
+                cv2.rectangle(frame, (bar_x, bar_y),
+                              (bar_x + fill_w, bar_y + bar_h), color, -1)
+        # Border
+        cv2.rectangle(frame, (bar_x, bar_y),
+                      (bar_x + bar_w, bar_y + bar_h), GREY, 1)
+
         if lock.progress > 0.1:
             cv2.putText(frame, f"LOCK {int(lock.progress * 100)}%",
                         (tip[0] + 18, tip[1] - 12), FONT, 0.45, color, 1,
@@ -328,8 +341,8 @@ class UIRenderer:
             pose = "point" if lock.pointing else ("off" if not lock.enabled
                                                   else "-")
             lines.append(
-                f"lock pose    {pose:>7}  turn {lock.progress:4.2f}"
-                f"  r {lock.normalized_radius:4.2f}")
+                f"lock pose    {pose:>7}  swipe {lock.progress:4.2f}"
+                f"  len {lock.normalized_length:4.2f}")
 
         height = 18 * len(lines) + 16
         top = frame.shape[0] - height - 10

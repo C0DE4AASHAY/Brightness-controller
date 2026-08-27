@@ -1,43 +1,37 @@
 """
-Air-drawn circle  ->  lock the workstation (Windows).
+Horizontal swipe  ->  lock the workstation (Windows).
 
 A self-contained gesture detector that runs *alongside* the brightness state
-machine. Point with your index finger and draw a circle ("O" / "0") in the air
+machine. Point with your index finger and swipe horizontally in the air
 and the screen locks. It shares no state with gesture_controller.py -- it only
 reads the same per-frame HandData -- so the brightness pinch and this lock
 gesture cannot interfere with each other.
 
-How the circle is detected -- winding number, not shape matching
-----------------------------------------------------------------
-Every frame the index fingertip's recent path (the last LOCK_CIRCLE_WINDOW
+How the swipe is detected
+-------------------------
+Every frame the index fingertip's recent path (the last LOCK_LINE_WINDOW
 seconds) is kept in a ring buffer. Each frame we:
 
-  1. take the centroid of those points,
-  2. sum the *signed* turning angle of the fingertip around that centroid,
-     unwrapping each step into (-pi, pi] so one full loop accumulates 2*pi.
+  1. measure the total horizontal displacement (max_x - min_x) in
+     hand-lengths,
+  2. measure the maximum vertical deviation from the starting Y position,
+  3. check that the path is "straight enough" by requiring the vertical
+     deviation to be a small fraction of the horizontal travel.
 
-When |accumulated angle| reaches LOCK_CIRCLE_TURNS full turns the gesture
-fires. This is robust in ways naive shape matching is not:
-
-  * A back-and-forth wave has a turning angle that oscillates around zero and
-    can never accumulate a full turn in one direction.
-  * The circle's size does not matter -- angle is scale free. A radius gate
-    (normalized by hand size) only rejects circles too small to be deliberate.
+When the horizontal displacement reaches LOCK_LINE_MIN_LENGTH hand-lengths
+and the path passes the straightness check, the gesture fires.
 
 Three guards stop it firing during normal use:
 
   * Pointing-pose gate: a path is collected only while the hand is pointing
     (index extended, the other fingers curled). A thumb-index pinch drag -- the
     brightness gesture -- is never a pointing pose, so its motion is never fed
-    to the circle detector at all.
-  * Roundness gate: the winding sum around a centroid is ill-defined when the
-    path runs *through* the centroid (a straight wave does exactly that, and it
-    can spuriously accumulate turning). Requiring every path point to stay a
-    reasonable fraction of the mean radius away from the centroid rejects that
-    degenerate case -- a real circle keeps a near-constant radius; a wave does
-    not.
-  * Cooldown: after a lock the detector sleeps for LOCK_CIRCLE_COOLDOWN seconds
-    and restarts from an empty path, so one circle locks exactly once.
+    to the swipe detector at all.
+  * Straightness gate: the vertical deviation relative to horizontal travel
+    must stay below LOCK_LINE_MAX_VERTICAL_RATIO.  A circle or random waving
+    produces too much vertical spread to pass.
+  * Cooldown: after a lock the detector sleeps for LOCK_LINE_COOLDOWN seconds
+    and restarts from an empty path, so one swipe locks exactly once.
 """
 
 from __future__ import annotations
@@ -66,19 +60,12 @@ from hand_tracker import (
 
 log = logging.getLogger(__name__)
 
-TWO_PI = 2.0 * math.pi
+# A path shorter than this (seconds) cannot be a deliberate swipe; it guards
+# against a one-frame tracking glitch momentarily satisfying the length test.
+MIN_PATH_TIME = 0.15
 
-# A path shorter than this (seconds) cannot be a deliberate circle; it guards
-# against a one-frame tracking glitch momentarily satisfying the angle test.
-MIN_PATH_TIME = 0.25
-
-# The winding sum is meaningless with only a handful of points.
-MIN_SAMPLES = 8
-
-# Every point of a real circle stays at roughly the mean radius. If the closest
-# point falls below this fraction of the mean, the path ran through its own
-# centre (a wave, not a loop) and the turning angle cannot be trusted.
-MIN_RADIUS_RATIO = 0.35
+# The displacement sum is meaningless with only a handful of points.
+MIN_SAMPLES = 6
 
 # Index-extended margin: the index tip must be at least this much farther from
 # the wrist than its PIP joint to count as "pointing".
@@ -91,11 +78,11 @@ class LockGestureResult:
 
     enabled: bool = True
     pointing: bool = False
-    progress: float = 0.0          # 0..1 fraction of the required turning
-    shape_ok: bool = False         # radius + roundness gates both satisfied
+    progress: float = 0.0          # 0..1 fraction of the required travel
+    shape_ok: bool = False         # straightness gate satisfied
     triggered: bool = False        # True only on the frame the lock fires
-    center: Optional[np.ndarray] = None   # path centroid, pixels (for the UI)
-    normalized_radius: float = 0.0        # mean radius / hand length
+    center: Optional[np.ndarray] = None   # midpoint of the swipe, pixels (for UI)
+    normalized_length: float = 0.0        # horizontal travel / hand length
 
 
 def lock_workstation() -> bool:
@@ -126,9 +113,9 @@ def lock_workstation() -> bool:
         return False
 
 
-class CircleLockDetector:
+class LineLockDetector:
     """
-    Detects an air-drawn circle of the index fingertip.
+    Detects a horizontal swipe of the index fingertip.
 
     One instance per session. Feed it every frame's HandData via update(); when
     the returned result.triggered is True, the caller locks the screen (see
@@ -159,7 +146,7 @@ class CircleLockDetector:
 
         if not (hand.detected and self._is_pointing(hand)):
             # Collect a path only while pointing, so a pinch drag (the
-            # brightness gesture) is never mistaken for the start of a circle.
+            # brightness gesture) is never mistaken for the start of a swipe.
             self._samples.clear()
             return LockGestureResult(pointing=False)
 
@@ -171,34 +158,49 @@ class CircleLockDetector:
             return LockGestureResult(pointing=True)
 
         pts = np.array([p for _, p in self._samples], dtype=np.float64)
-        center = pts.mean(axis=0)
-        distances = np.linalg.norm(pts - center, axis=1)
-        mean_radius = float(distances.mean())
         scale = hand.hand_scale if hand.hand_scale > 0.0 else 1.0
-        normalized_radius = mean_radius / scale
 
-        radius_ok = normalized_radius >= cfg.lock_circle_min_radius
-        round_ok = (
-            mean_radius > 0.0
-            and float(distances.min()) >= MIN_RADIUS_RATIO * mean_radius
+        # Horizontal displacement in hand-lengths
+        x_min, x_max = float(pts[:, 0].min()), float(pts[:, 0].max())
+        horizontal = (x_max - x_min) / scale
+
+        # Vertical deviation: max spread from starting Y
+        y_start = float(pts[0, 1])
+        y_deviations = np.abs(pts[:, 1] - y_start)
+        max_vertical = float(y_deviations.max()) / scale
+
+        # Straightness check: vertical deviation must be small relative
+        # to horizontal travel
+        straight_ok = (
+            horizontal > 0.0
+            and max_vertical <= cfg.lock_line_max_vertical_ratio * horizontal
         )
-        shape_ok = radius_ok and round_ok
 
-        winding = self._winding_angle(pts, center)
+        # Length check
+        length_ok = horizontal >= cfg.lock_line_min_length
+
+        shape_ok = straight_ok and length_ok
+
+        required = max(1e-6, cfg.lock_line_min_length)
+        progress = min(1.0, horizontal / required) if straight_ok else 0.0
+
         span = self._samples[-1][0] - self._samples[0][0]
-        required = max(1e-6, cfg.lock_circle_turns * TWO_PI)
-        progress = min(1.0, abs(winding) / required) if shape_ok else 0.0
 
         triggered = (
             shape_ok
             and span >= MIN_PATH_TIME
-            and abs(winding) >= required
         )
+
         if triggered:
-            self._cooldown_until = now + cfg.lock_circle_cooldown
+            self._cooldown_until = now + cfg.lock_line_cooldown
             self._samples.clear()
-            log.debug("Circle recognised: winding=%.2f rad, r=%.2f hand-lengths",
-                      winding, normalized_radius)
+            log.debug("Swipe recognised: travel=%.2f hand-lengths, "
+                      "v_ratio=%.2f",
+                      horizontal,
+                      max_vertical / horizontal if horizontal > 0 else 0)
+
+        # Midpoint of the swipe for UI drawing
+        center = pts.mean(axis=0) if len(pts) > 0 else None
 
         return LockGestureResult(
             pointing=True,
@@ -206,28 +208,14 @@ class CircleLockDetector:
             shape_ok=shape_ok,
             triggered=triggered,
             center=center,
-            normalized_radius=normalized_radius,
+            normalized_length=horizontal,
         )
 
-    # -- geometry -----------------------------------------------------------
+    # -- helpers ------------------------------------------------------------
     def _prune(self, now: float) -> None:
-        window = self.config.lock_circle_window
+        window = self.config.lock_line_window
         while self._samples and (now - self._samples[0][0]) > window:
             self._samples.popleft()
-
-    @staticmethod
-    def _winding_angle(pts: np.ndarray, center: np.ndarray) -> float:
-        """
-        Signed total turning of the points around `center`, in radians.
-
-        Each step's angle change is unwrapped into (-pi, pi] before summing, so
-        a genuine loop accumulates +/-2*pi while a wave cancels out near zero.
-        """
-        rel = pts - center
-        angles = np.arctan2(rel[:, 1], rel[:, 0])
-        diffs = np.diff(angles)
-        diffs = (diffs + math.pi) % TWO_PI - math.pi   # wrap into (-pi, pi]
-        return float(np.sum(diffs))
 
     def _is_pointing(self, hand: HandData) -> bool:
         """
