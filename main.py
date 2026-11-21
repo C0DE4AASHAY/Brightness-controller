@@ -41,6 +41,7 @@ from brightness_controller import BrightnessController, list_displays
 from camera import Camera, CameraError
 from config import Config
 from gesture_controller import GestureController, GestureResult
+from gesture_manager import GestureManager, GestureManagerResult
 from hand_tracker import HandData, HandTracker
 from lock_gesture import LineLockDetector, LockGestureResult, lock_workstation
 from ui import FPSCounter, UIRenderer
@@ -177,6 +178,10 @@ def _build_parser() -> argparse.ArgumentParser:
     gest.add_argument("--no-lock-gesture", action="store_true",
                       help="disable the 'swipe to lock the screen' "
                            "gesture")
+    gest.add_argument("--no-window-switch", action="store_true",
+                      help="disable the window switching gesture")
+    gest.add_argument("--no-app-launch", action="store_true",
+                      help="disable the middle-finger app launcher gesture")
 
     out = parser.add_argument_group("brightness")
     out.add_argument("--display", default=None, metavar="ID",
@@ -251,6 +256,10 @@ def _apply_args(config: Config, args: argparse.Namespace) -> Config:
         config.enable_spread_gesture = False
     if args.no_lock_gesture:
         config.lock_gesture_enabled = False
+    if getattr(args, "no_window_switch", False):
+        config.window_switch_enabled = False
+    if getattr(args, "no_app_launch", False):
+        config.app_launch_enabled = False
     if args.dry_run:
         config.dry_run = True
     if args.no_ui:
@@ -279,6 +288,7 @@ class Application:
         self.brightness: Optional[BrightnessController] = None
         self.gesture = GestureController(config)
         self.locker = LineLockDetector(config)
+        self.gesture_mgr = GestureManager(config)
         self.ui = UIRenderer(config)
         self.fps = FPSCounter(config.fps_average_window)
         self._window_open = False
@@ -382,15 +392,17 @@ class Application:
                 continue
 
             hand = self.tracker.process(frame, dt)
-            result = self.gesture.update(hand, dt, now)
+
+            # --- Unified gesture processing ---
+            mgr_result = self.gesture_mgr.update(hand, dt, now)
+            result = mgr_result.brightness
 
             if result.brightness_set is not None:
                 self.brightness.set_target(result.brightness_set)
             self.brightness.add(result.brightness_delta)
             self.brightness.tick(dt)
 
-            lock = self.locker.update(hand, now)
-            if lock.triggered:
+            if mgr_result.lock.triggered:
                 self._lock_screen()
 
             if cfg.debug_mode and result.brightness_delta:
@@ -400,7 +412,7 @@ class Application:
                     result.signed_velocity, result.brightness_delta,
                     self.brightness.target)
 
-            self._present(frame, hand, result, lock=lock)
+            self._present(frame, hand, result, mgr_result=mgr_result)
             if not self._pump_keys():
                 break
 
@@ -414,15 +426,14 @@ class Application:
         across the lock, then issues the Win32 lock. The detector's own
         cooldown prevents an immediate re-lock when the user signs back in.
         """
-        self.gesture.reset(hard=True)
+        self.gesture_mgr.reset(hard=True)
         ok = lock_workstation()
         log.info("Swipe gesture recognised -> workstation lock %s",
                  "issued" if ok else "unavailable")
 
     def _handle_no_frame(self, dt: float) -> None:
         """Camera gave us nothing: freeze the gesture, keep the app alive."""
-        self.gesture.reset(hard=True)
-        self.locker.reset()
+        self.gesture_mgr.reset(hard=True)
         self.brightness.tick(dt)
 
         if self.config.show_ui:
@@ -449,15 +460,17 @@ class Application:
         hand: HandData,
         result: GestureResult,
         camera_connected: bool = True,
-        lock: Optional[LockGestureResult] = None,
+        mgr_result: Optional[GestureManagerResult] = None,
     ) -> None:
         if not self.config.show_ui:
             self._destroy_window()
             self._print_status(hand, result, camera_connected)
             return
 
+        lock = mgr_result.lock if mgr_result else None
         self.ui.render(frame, hand, result, self.brightness, self.fps.fps,
-                       camera_connected=camera_connected, lock=lock)
+                       camera_connected=camera_connected, lock=lock,
+                       mgr_result=mgr_result)
         cv2.imshow(self.config.window_name, frame)
         self._window_open = True
 
@@ -517,17 +530,21 @@ class Application:
         elif key in (ord("i"), ord("I")):
             cfg.invert_direction = not cfg.invert_direction
             log.info("Direction inverted: %s", cfg.invert_direction)
-        elif key in (ord("l"), ord("L")):
+        if key in (ord("l"), ord("L")):
             cfg.lock_gesture_enabled = not cfg.lock_gesture_enabled
             if not cfg.lock_gesture_enabled:
-                self.locker.reset()
+                self.gesture_mgr.lock_detector.reset()
             log.info("Lock gesture %s",
                      "on" if cfg.lock_gesture_enabled else "off")
         elif key in (ord("r"), ord("R")):
-            self.gesture.reset(hard=True)
+            self.gesture_mgr.reset(hard=True)
             log.info("Gesture state reset")
         elif key in (ord("h"), ord("H")):
             self.ui.toggle_help()
+        elif key in (ord("p"), ord("P")):
+            paused = self.gesture_mgr.toggle_pause()
+            log.info("Gesture recognition %s",
+                     "PAUSED" if paused else "RESUMED")
         return True
 
     def _read_key(self) -> Optional[int]:

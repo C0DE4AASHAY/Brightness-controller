@@ -8,7 +8,7 @@ about how the controller behaves -- it only stops the drawing work.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -18,6 +18,9 @@ from config import Config
 from gesture_controller import GestureResult, GestureState
 from hand_tracker import HAND_CONNECTIONS, HandData
 from lock_gesture import LockGestureResult
+
+if TYPE_CHECKING:
+    from gesture_manager import GestureManagerResult
 
 # -- palette (BGR) ----------------------------------------------------------
 WHITE = (255, 255, 255)
@@ -48,6 +51,7 @@ HELP_LINES = (
     "i        invert direction",
     "l        toggle lock gesture",
     "r        reset gesture",
+    "p        pause/resume all",
     "h        toggle this panel",
 )
 
@@ -83,24 +87,39 @@ class UIRenderer:
         fps: float,
         camera_connected: bool = True,
         lock: Optional[LockGestureResult] = None,
+        mgr_result: Optional["GestureManagerResult"] = None,
     ) -> np.ndarray:
         if self.config.draw_skeleton and hand.detected:
             self._draw_skeleton(frame, hand)
         if hand.detected:
             self._draw_pinch(frame, hand, gesture)
             self._draw_lock(frame, hand, lock)
+            if mgr_result:
+                self._draw_app_launch_progress(frame, hand, mgr_result)
+                self._draw_five_finger_progress(frame, hand, mgr_result)
 
-        self._draw_status_panel(frame, hand, gesture, brightness, fps)
+        self._draw_status_panel(frame, hand, gesture, brightness, fps,
+                                mgr_result=mgr_result)
         self._draw_brightness_bar(frame, brightness)
 
-        if not camera_connected:
+        if mgr_result and mgr_result.paused:
+            self._draw_banner(frame, "PAUSED - press P to resume", AMBER)
+        elif not camera_connected:
             self._draw_banner(frame, "CAMERA DISCONNECTED - reconnecting...", RED)
         elif not brightness.available:
             self._draw_banner(
                 frame, "SIMULATION MODE - no display is being changed", AMBER)
 
+        # Trigger notification banners
+        if mgr_result:
+            if mgr_result.window_switch.triggered:
+                desc = mgr_result.window_switch.trigger_type or mgr_result.window_switch.direction.value
+                self._draw_notification(frame, f"Window Switch: {desc}", GREEN)
+            elif mgr_result.app_launch.triggered:
+                self._draw_notification(frame, "Launching YouTube...", GREEN)
+
         if self.config.debug_mode:
-            self._draw_debug(frame, hand, gesture, brightness, lock)
+            self._draw_debug(frame, hand, gesture, brightness, lock, mgr_result)
         if self._show_help:
             self._draw_help(frame)
 
@@ -217,20 +236,29 @@ class UIRenderer:
         gesture: GestureResult,
         brightness: BrightnessController,
         fps: float,
+        mgr_result: Optional["GestureManagerResult"] = None,
     ) -> None:
+        active_gesture = "Idle"
+        status = "Running"
+        if mgr_result:
+            active_gesture = mgr_result.active_gesture
+            if mgr_result.paused:
+                status = "Paused"
+
         rows = [
             ("Hand",
              "Detected" if hand.detected else "Not Detected",
              GREEN if hand.detected else RED),
-            ("Gesture", gesture.state.label,
-             STATE_COLORS.get(gesture.state, GREY)),
+            ("Gesture", active_gesture,
+             self._gesture_name_color(active_gesture)),
             ("Brightness", f"{brightness.percent}%", WHITE),
             ("Movement", self._movement_text(gesture),
              self._movement_color(gesture)),
+            ("Status", status, GREEN if status == "Running" else AMBER),
             ("FPS", f"{fps:.0f}", self._fps_color(fps)),
         ]
 
-        width, height = 236, 24 * len(rows) + 16
+        width, height = 260, 24 * len(rows) + 16
         self._panel(frame, 10, 10, width, height)
 
         y = 32
@@ -259,6 +287,22 @@ class UIRenderer:
         if gesture.depth_guard_active:
             return AMBER
         return GREEN if gesture.direction else GREY
+
+    @staticmethod
+    def _gesture_name_color(name: str):
+        if name in ("PAUSED", "No Hand"):
+            return RED
+        if "Brightness" in name:
+            return GREEN
+        if "Window" in name or "Swip" in name:
+            return CYAN
+        if "YouTube" in name:
+            return MAGENTA
+        if "Pinch" in name or "Hold" in name:
+            return AMBER
+        if name == "Pointing":
+            return BLUE
+        return GREY
 
     @staticmethod
     def _fps_color(fps: float):
@@ -304,6 +348,87 @@ class UIRenderer:
         return (int(220 - 120 * t), int(160 + 60 * t), int(90 + 140 * t))
 
     # -- overlays -----------------------------------------------------------
+    def _draw_app_launch_progress(
+        self,
+        frame: np.ndarray,
+        hand: HandData,
+        mgr_result: "GestureManagerResult",
+    ) -> None:
+        """Draw a confirmation ring for the middle-finger gesture."""
+        app = mgr_result.app_launch
+        if not app.gesture_active or app.confirmation_progress <= 0.0:
+            return
+
+        # Draw near the middle fingertip if landmarks are available
+        if hand.landmarks is not None:
+            from hand_tracker import MIDDLE_TIP
+            center = _pt(hand.landmarks[MIDDLE_TIP])
+        else:
+            center = _pt(hand.midpoint)
+
+        color = GREEN if app.confirmation_progress >= 1.0 else MAGENTA
+        self._draw_arc(frame, center, 30, app.confirmation_progress, color)
+        pct = int(app.confirmation_progress * 100)
+        cv2.putText(frame, f"YT {pct}%",
+                    (center[0] + 20, center[1] - 15), FONT, 0.5,
+                    color, 1, cv2.LINE_AA)
+
+    def _draw_five_finger_progress(
+        self,
+        frame: np.ndarray,
+        hand: HandData,
+        mgr_result: "GestureManagerResult",
+    ) -> None:
+        """Draw visual feedback when five fingers come together."""
+        ws = mgr_result.window_switch
+        if not ws.five_finger_active or ws.gather_centroid is None:
+            return
+
+        center = _pt(ws.gather_centroid)
+        color = GREEN if ws.gather_progress >= 1.0 else CYAN
+
+        # Draw lines from all 5 fingertips to centroid to show cluster convergence
+        if hand.landmarks is not None:
+            from hand_tracker import (
+                INDEX_TIP,
+                MIDDLE_TIP,
+                PINKY_TIP,
+                RING_TIP,
+                THUMB_TIP,
+            )
+            for tip_idx in (THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP):
+                tip_pt = _pt(hand.landmarks[tip_idx])
+                cv2.line(frame, tip_pt, center, CYAN, 1, cv2.LINE_AA)
+                cv2.circle(frame, tip_pt, 4, CYAN, -1, cv2.LINE_AA)
+
+        # Dwell progress arc around centroid
+        self._draw_arc(frame, center, 24, ws.gather_progress, color)
+        pct = int(ws.gather_progress * 100)
+        cv2.putText(
+            frame,
+            f"5F {pct}%",
+            (center[0] + 16, center[1] - 10),
+            FONT,
+            0.45,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    @staticmethod
+    def _draw_notification(frame: np.ndarray, text: str, color) -> None:
+        """Brief notification banner at the top-center of the frame."""
+        height, width = frame.shape[:2]
+        (tw, th), _ = cv2.getTextSize(text, FONT, 0.65, 2)
+        x = max(10, (width - tw) // 2)
+        y = 50
+        cv2.rectangle(frame, (x - 12, y - th - 10), (x + tw + 12, y + 10),
+                      (25, 25, 25), -1)
+        cv2.rectangle(frame, (x - 12, y - th - 10), (x + tw + 12, y + 10),
+                      color, 2)
+        cv2.putText(frame, text, (x, y), FONT, 0.65, color, 2, cv2.LINE_AA)
+
+    # -- overlays -----------------------------------------------------------
     def _draw_debug(
         self,
         frame: np.ndarray,
@@ -311,6 +436,7 @@ class UIRenderer:
         gesture: GestureResult,
         brightness: BrightnessController,
         lock: Optional[LockGestureResult] = None,
+        mgr_result: Optional["GestureManagerResult"] = None,
     ) -> None:
         lines = [
             f"thumb        {self._point(hand.thumb_tip, hand.detected)}",
@@ -344,9 +470,33 @@ class UIRenderer:
                 f"lock pose    {pose:>7}  swipe {lock.progress:4.2f}"
                 f"  len {lock.normalized_length:4.2f}")
 
+        if mgr_result is not None:
+            ws = mgr_result.window_switch
+            al = mgr_result.app_launch
+            lines.append(f"active       {mgr_result.active_gesture}")
+            lines.append(
+                f"win switch   {'swipe' if ws.swiping else '-':>7}"
+                f"  prog {ws.progress:4.2f}"
+                f"  cd {ws.cooldown_remaining:3.1f}s")
+            lines.append(
+                f"app launch   "
+                f"{'YES' if al.gesture_active else '-':>7}"
+                f"  conf {al.confirmation_progress:4.2f}"
+                f"  cd {al.cooldown_remaining:3.1f}s")
+            if mgr_result.finger_states:
+                fs = mgr_result.finger_states
+                fingers = "".join([
+                    "T" if fs.thumb else ".",
+                    "I" if fs.index else ".",
+                    "M" if fs.middle else ".",
+                    "R" if fs.ring else ".",
+                    "P" if fs.pinky else ".",
+                ])
+                lines.append(f"fingers      {fingers}")
+
         height = 18 * len(lines) + 16
         top = frame.shape[0] - height - 10
-        self._panel(frame, 10, top, 340, height)
+        self._panel(frame, 10, top, 380, height)
 
         y = top + 20
         for line in lines:

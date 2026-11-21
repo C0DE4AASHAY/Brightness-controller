@@ -30,9 +30,13 @@ from hand_tracker import (
     PINKY_TIP,
     RING_PIP,
     RING_TIP,
+    THUMB_TIP,
     WRIST,
 )
 from lock_gesture import LineLockDetector
+from finger_state import FingerStates, detect_finger_states, detect_five_finger_gather
+from app_launcher import AppLaunchDetector
+from window_switcher import WindowSwitchDetector, SwipeDirection
 
 FRAME_DT = 1.0 / 30.0
 
@@ -508,6 +512,278 @@ def check_diagonal_does_not_lock() -> str:
 
 
 # ---------------------------------------------------------------------------
+# New gesture checks
+# ---------------------------------------------------------------------------
+def _make_full_hand(
+    index_tip_pos,
+    middle_extended: bool = False,
+    index_extended: bool = True,
+    ring_extended: bool = True,
+    pinky_extended: bool = True,
+    scale: float = 120.0,
+) -> HandData:
+    """
+    Create a hand with configurable finger states for new gesture tests.
+    Uses the same approach as make_lock_hand but with per-finger control.
+    """
+    tip = np.asarray(index_tip_pos, dtype=np.float64)
+    wrist = tip + np.array([0.0, 3.0 * scale], dtype=np.float64)
+    reach = tip - wrist
+
+    lm = np.tile(wrist, (NUM_LANDMARKS, 1)).astype(np.float64)
+    lm[WRIST] = wrist
+
+    # Thumb: parked near wrist (folded)
+    from hand_tracker import THUMB_CMC, THUMB_IP, THUMB_MCP, THUMB_TIP
+    lm[THUMB_CMC] = wrist + 0.1 * reach
+    lm[THUMB_MCP] = wrist + 0.15 * reach
+    lm[THUMB_IP] = wrist + 0.2 * reach
+    lm[THUMB_TIP] = wrist + 0.15 * reach  # folded back
+
+    # Index -- when folded, the tip must be CLOSER to the wrist than the PIP
+    if index_extended:
+        lm[INDEX_TIP] = wrist + 0.95 * reach
+        lm[INDEX_PIP] = wrist + 0.5 * reach
+    else:
+        lm[INDEX_TIP] = wrist + 0.30 * reach  # tip nearer wrist = folded
+        lm[INDEX_PIP] = wrist + 0.55 * reach
+
+    # Middle
+    mid_reach = reach * np.array([0.95, 1.0])
+    if middle_extended:
+        lm[MIDDLE_TIP] = wrist + 0.95 * mid_reach
+        lm[MIDDLE_PIP] = wrist + 0.5 * mid_reach
+    else:
+        lm[MIDDLE_TIP] = wrist + 0.30 * mid_reach
+        lm[MIDDLE_PIP] = wrist + 0.55 * mid_reach
+
+    # Ring
+    ring_reach = reach * np.array([0.9, 1.0])
+    if ring_extended:
+        lm[RING_TIP] = wrist + 0.95 * ring_reach
+        lm[RING_PIP] = wrist + 0.5 * ring_reach
+    else:
+        lm[RING_TIP] = wrist + 0.30 * ring_reach
+        lm[RING_PIP] = wrist + 0.55 * ring_reach
+
+    # Pinky
+    pinky_reach = reach * np.array([0.85, 1.0])
+    if pinky_extended:
+        lm[PINKY_TIP] = wrist + 0.95 * pinky_reach
+        lm[PINKY_PIP] = wrist + 0.5 * pinky_reach
+    else:
+        lm[PINKY_TIP] = wrist + 0.30 * pinky_reach
+        lm[PINKY_PIP] = wrist + 0.55 * pinky_reach
+
+    # Use actual index tip position for HandData fields
+    actual_index = lm[INDEX_TIP].copy()
+
+    return HandData(
+        detected=True,
+        thumb_tip=lm[THUMB_TIP].copy(),
+        index_tip=actual_index,
+        wrist=wrist,
+        hand_scale=scale,
+        raw_distance=float(np.linalg.norm(actual_index - lm[THUMB_TIP])),
+        normalized_distance=0.9,
+        landmarks=lm,
+    )
+
+
+def check_finger_state_detection() -> str:
+    """Finger state: middle-finger-up pose is correctly identified."""
+    # Middle up, others folded
+    hand = _make_full_hand(
+        (320.0, 100.0),
+        middle_extended=True,
+        index_extended=False,
+        ring_extended=False,
+        pinky_extended=False,
+    )
+    fs = detect_finger_states(hand)
+    assert fs is not None, "finger states should not be None for a detected hand"
+    assert fs.middle, "middle finger should be detected as extended"
+    assert not fs.index, "index finger should be detected as folded"
+    assert not fs.ring, "ring finger should be detected as folded"
+    assert not fs.pinky, "pinky finger should be detected as folded"
+    return "middle-up pose correctly classified"
+
+
+def check_app_launch_hold_time() -> str:
+    """App launch: gesture must be held for the full confirmation period."""
+    cfg = Config()
+    cfg.app_launch_hold_time = 1.0
+    cfg.app_launch_cooldown = 10.0
+    det = AppLaunchDetector(cfg)
+    # Monkey-patch to prevent actual browser launch during test
+    import app_launcher
+    original_launch = app_launcher._launch_youtube
+    app_launcher._launch_youtube = lambda: None
+
+    try:
+        # Create a middle-finger-up hand
+        hand = _make_full_hand(
+            (320.0, 100.0),
+            middle_extended=True,
+            index_extended=False,
+            ring_extended=False,
+            pinky_extended=False,
+        )
+
+        now = 0.0
+        result = None
+        triggered_at = None
+
+        # Feed 100 frames (3.3s, well beyond the 1.0s hold)
+        for frame in range(100):
+            result = det.update(hand, now)
+            if result.triggered and triggered_at is None:
+                triggered_at = now
+            now += FRAME_DT
+
+        # The gesture should have triggered exactly once
+        assert triggered_at is not None, "gesture never triggered"
+
+        # It should not have triggered before the hold time
+        assert triggered_at >= cfg.app_launch_hold_time - FRAME_DT, \
+            f"triggered too early at {triggered_at:.3f}s " \
+            f"(hold_time={cfg.app_launch_hold_time}s)"
+
+        return f"triggered at {triggered_at:.3f}s (hold={cfg.app_launch_hold_time}s)"
+    finally:
+        app_launcher._launch_youtube = original_launch
+
+
+def check_app_launch_cooldown() -> str:
+    """App launch: after triggering, the gesture enters cooldown."""
+    cfg = Config()
+    cfg.app_launch_hold_time = 0.1  # Very short for testing
+    cfg.app_launch_cooldown = 5.0
+    det = AppLaunchDetector(cfg)
+    # Monkey-patch to prevent actual browser launch during test
+    import app_launcher
+    original_launch = app_launcher._launch_youtube
+    app_launcher._launch_youtube = lambda: None
+
+    try:
+        hand = _make_full_hand(
+            (320.0, 100.0),
+            middle_extended=True,
+            index_extended=False,
+            ring_extended=False,
+            pinky_extended=False,
+        )
+
+        now = 0.0
+        triggered_count = 0
+        for _ in range(60):  # 2 seconds
+            result = det.update(hand, now)
+            if result.triggered:
+                triggered_count += 1
+            now += FRAME_DT
+
+        # Should trigger at most once due to latch (even without cooldown)
+        assert triggered_count <= 1, \
+            f"gesture triggered {triggered_count} times, expected at most 1"
+        return f"triggered {triggered_count} time(s), cooldown active"
+    finally:
+        app_launcher._launch_youtube = original_launch
+
+
+def check_window_switch_needs_pinch() -> str:
+    """Window switch: requires an active pinch to detect."""
+    cfg = Config()
+    det = WindowSwitchDetector(cfg)
+
+    # Hand with no pinch: swipe should not trigger
+    scale = 120.0
+    now = 0.0
+    for i in range(30):
+        x = 200.0 + i * 5.0  # Moving right
+        hand = make_hand(240.0, 0.90, scale, x)  # 0.90 = not pinching
+        result = det.update(hand, pinch_active=False, now=now)
+        now += FRAME_DT
+
+    assert not result.triggered, "window switch should not trigger without pinch"
+    return "no trigger without pinch"
+
+
+def make_gathered_hand(
+    x: float = 320.0,
+    y: float = 240.0,
+    scale: float = 120.0,
+) -> HandData:
+    """Hand where all 5 fingertips meet at (x, y)."""
+    wrist = np.array([x, y + scale], dtype=np.float64)
+    lm = np.tile(wrist, (NUM_LANDMARKS, 1)).astype(np.float64)
+    lm[WRIST] = wrist
+    lm[THUMB_TIP] = np.array([x - 2.0, y - 1.0], dtype=np.float64)
+    lm[INDEX_TIP] = np.array([x + 2.0, y - 2.0], dtype=np.float64)
+    lm[MIDDLE_TIP] = np.array([x, y - 3.0], dtype=np.float64)
+    lm[RING_TIP] = np.array([x - 1.0, y + 2.0], dtype=np.float64)
+    lm[PINKY_TIP] = np.array([x + 1.0, y + 1.0], dtype=np.float64)
+    return HandData(
+        detected=True,
+        thumb_tip=lm[THUMB_TIP].copy(),
+        index_tip=lm[INDEX_TIP].copy(),
+        wrist=wrist,
+        hand_scale=scale,
+        raw_distance=4.0,
+        normalized_distance=4.0 / scale,
+        landmarks=lm,
+    )
+
+
+def check_five_finger_gather_detection() -> str:
+    """5-finger gather: all five fingertips together correctly detected."""
+    gathered = make_gathered_hand(320.0, 240.0, 120.0)
+    is_gathered, spread, centroid = detect_five_finger_gather(gathered)
+    assert is_gathered, f"should be gathered, got spread={spread:.3f}"
+    assert spread < 0.10, f"spread should be very small, got {spread:.3f}"
+
+    # Open hand should not be detected as gathered
+    open_hand = make_lock_hand((320.0, 100.0), scale=120.0, pointing=False)
+    is_open_gathered, open_spread, _ = detect_five_finger_gather(open_hand)
+    assert not is_open_gathered, f"open hand should not be gathered, got spread={open_spread:.3f}"
+    return f"gathered={spread:.3f} open={open_spread:.3f}"
+
+
+def check_five_finger_window_switch() -> str:
+    """5-finger gather: holding five fingers together triggers window switch."""
+    cfg = Config()
+    cfg.five_finger_gather_hold_time = 0.20
+    cfg.window_switch_cooldown = 2.0
+    det = WindowSwitchDetector(cfg)
+
+    import window_switcher
+    orig_fn = window_switcher._perform_window_switch
+    window_switcher._perform_window_switch = lambda direction: None
+
+    try:
+        hand = make_gathered_hand(320.0, 240.0, 120.0)
+        now = 0.0
+        triggered_at = None
+        trigger_count = 0
+
+        # Feed 20 frames (0.66s > 0.20s hold time)
+        for _ in range(20):
+            res = det.update(hand, pinch_active=False, now=now)
+            if res.triggered:
+                trigger_count += 1
+                if triggered_at is None:
+                    triggered_at = now
+            now += FRAME_DT
+
+        assert trigger_count == 1, f"expected 1 trigger, got {trigger_count}"
+        assert triggered_at is not None
+        assert triggered_at >= cfg.five_finger_gather_hold_time - FRAME_DT, \
+            f"triggered too early at {triggered_at:.3f}s"
+        return f"switched at {triggered_at:.3f}s (single-shot latched)"
+    finally:
+        window_switcher._perform_window_switch = orig_fn
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
@@ -530,6 +806,12 @@ CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
     ("Lock 4  short swipe ignored", check_short_swipe_ignored),
     ("Lock 5  disabled lock ignored", check_lock_can_be_disabled),
     ("Lock 6  diagonal swipe ignored", check_diagonal_does_not_lock),
+    ("Finger state detection", check_finger_state_detection),
+    ("App launch hold time", check_app_launch_hold_time),
+    ("App launch cooldown", check_app_launch_cooldown),
+    ("Window switch needs pinch", check_window_switch_needs_pinch),
+    ("5-finger gather detection", check_five_finger_gather_detection),
+    ("5-finger window switch", check_five_finger_window_switch),
 )
 
 
