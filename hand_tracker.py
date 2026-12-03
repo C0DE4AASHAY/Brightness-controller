@@ -106,8 +106,13 @@ HAND_CONNECTIONS = (
 )
 
 # A hand smaller than this (in pixels) is almost certainly a false positive or
-# so far away that the landmarks are meaningless.
-MIN_USABLE_HAND_SCALE = 12.0
+# so far away that the landmarks are meaningless. Raised to 25.0 px to eliminate
+# tiny background noise / spurious detections during random movements.
+MIN_USABLE_HAND_SCALE = 25.0
+
+# Normalized frame margin: landmarks closer to the frame edge than this indicate
+# a hand entering/exiting or cut off by the camera boundary.
+FRAME_EDGE_MARGIN = 0.015
 
 # Where the Tasks model is cached, and where to fetch it from.
 def _bundle_base_dir() -> str:
@@ -490,6 +495,10 @@ class HandTracker:
             self._on_hand_lost()
             return HandData.none()
 
+        if not self._is_valid_hand(normalized_points, score):
+            self._on_hand_lost()
+            return HandData.none()
+
         # -> pixel space, correcting for the frame's aspect ratio.
         points = normalized_points * np.array([width, height],
                                               dtype=np.float64)
@@ -538,6 +547,28 @@ class HandTracker:
         )
 
     # -- internals ----------------------------------------------------------
+    def _is_valid_hand(self, normalized_points: np.ndarray, score: float) -> bool:
+        """
+        Validate that all five fingers / the hand are properly shown in camera:
+          * MediaPipe confidence score must meet the configured detection threshold.
+          * Wrist and all 5 fingertips (thumb, index, middle, ring, pinky) must
+            be cleanly within the camera frame view (not clipped at borders).
+            This eliminates buggy edge detections during random hand movements.
+        """
+        if score > 0.0 and score < self.config.detection_confidence:
+            return False
+
+        # Key landmarks that define complete hand presence in camera
+        key_landmarks = (WRIST, THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP)
+        margin = FRAME_EDGE_MARGIN
+
+        for idx in key_landmarks:
+            x, y = normalized_points[idx]
+            if x < margin or x > (1.0 - margin) or y < margin or y > (1.0 - margin):
+                return False
+
+        return True
+
     def _downscale(self, frame_bgr: np.ndarray) -> np.ndarray:
         width = frame_bgr.shape[1]
         target = self.config.process_width

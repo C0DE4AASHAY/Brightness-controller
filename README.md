@@ -139,11 +139,20 @@ Requirements:
 - Will not trigger repeatedly while the gesture is held
 - Falls back to the default browser if Chrome is not found
 
-### 4. Screen Lock (Index Point + Horizontal Swipe)
+### 4. Screen Lock (Thumb + Index + Pinky Up — 🤟)
 
 | Gesture | Action |
 |---------|--------|
-| **Point index finger** + horizontal swipe | Lock the workstation (Win+L) |
+| **Thumb, Index & Pinky extended (🤟)** | Lock the workstation instantly (Win+L) |
+
+Requirements & Behavior:
+- **Instant Pose Recognition**: Extend thumb, index, and pinky while keeping middle and ring fingers folded into the palm (the 🤟 "I Love You" / Spider-Man web-shooter gesture).
+- **No swipe required**: The old horizontal finger swipe has been removed; simply showing the 🤟 pose locks the screen instantly.
+- **Single-shot latching**: Locks once immediately; will not spam locks while the hand remains in the pose.
+- **3.0-second cooldown**: Prevents immediate accidental re-locking after unlocking the PC.
+- **Pinch & Gather Protection**: If a 5-finger gather or brightness pinch is active, screen locking is completely suppressed.
+- **Frame boundary validation**: Hands must be cleanly inside the camera frame (all 5 fingertips and wrist within margins).
+- Visual feedback: Overlay displays `LOCK 🤟` indicator and top notification banner displays `Workstation Locked!`.
 
 ---
 

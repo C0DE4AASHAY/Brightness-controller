@@ -1,75 +1,48 @@
 """
-Horizontal swipe  ->  lock the workstation (Windows).
+Thumb + Index + Pinky Up (🤟)  ->  lock the workstation (Windows).
 
-A self-contained gesture detector that runs *alongside* the brightness state
-machine. Point with your index finger and swipe horizontally in the air
-and the screen locks. It shares no state with gesture_controller.py -- it only
-reads the same per-frame HandData -- so the brightness pinch and this lock
-gesture cannot interfere with each other.
+Replaces the old horizontal swipe gesture with an instant pose gesture:
+when the webcam detects thumb, index, and pinky extended while middle
+and ring are curled/folded, the workstation is locked immediately (Win+L).
 
-How the swipe is detected
--------------------------
-Every frame the index fingertip's recent path (the last LOCK_LINE_WINDOW
-seconds) is kept in a ring buffer. Each frame we:
-
-  1. measure the total horizontal displacement (max_x - min_x) in
-     hand-lengths,
-  2. measure the maximum vertical deviation from the starting Y position,
-  3. check that the path is "straight enough" by requiring the vertical
-     deviation to be a small fraction of the horizontal travel.
-
-When the horizontal displacement reaches LOCK_LINE_MIN_LENGTH hand-lengths
-and the path passes the straightness check, the gesture fires.
-
-Three guards stop it firing during normal use:
-
-  * Pointing-pose gate: a path is collected only while the hand is pointing
-    (index extended, the other fingers curled). A thumb-index pinch drag -- the
-    brightness gesture -- is never a pointing pose, so its motion is never fed
-    to the swipe detector at all.
-  * Straightness gate: the vertical deviation relative to horizontal travel
-    must stay below LOCK_LINE_MAX_VERTICAL_RATIO.  A circle or random waving
-    produces too much vertical spread to pass.
-  * Cooldown: after a lock the detector sleeps for LOCK_LINE_COOLDOWN seconds
-    and restarts from an empty path, so one swipe locks exactly once.
+Guards:
+  * Strict pose classification: Thumb=UP, Index=UP, Pinky=UP, Middle=FOLDED, Ring=FOLDED.
+  * Instant / short confirmation dwell (~0.05s) to reject single-frame tracking glitches.
+  * Single-shot latch: will not trigger repeatedly while the hand is held in the pose.
+  * Cooldown (3.0s): after locking, sleeps to prevent accidental double-locking.
+  * 5-Finger Gather / Pinch protection: any pinch or 5-finger cluster disables the gesture.
 """
 
 from __future__ import annotations
 
 import logging
-import math
-from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Optional, Tuple
+from typing import Optional
 
 import numpy as np
 
 from config import Config
+from finger_state import detect_finger_states, detect_five_finger_gather
 from hand_tracker import (
     HandData,
+    INDEX_MCP,
     INDEX_PIP,
     INDEX_TIP,
     MIDDLE_PIP,
     MIDDLE_TIP,
+    PINKY_MCP,
     PINKY_PIP,
     PINKY_TIP,
     RING_PIP,
     RING_TIP,
+    THUMB_CMC,
+    THUMB_IP,
+    THUMB_MCP,
+    THUMB_TIP,
     WRIST,
 )
 
 log = logging.getLogger(__name__)
-
-# A path shorter than this (seconds) cannot be a deliberate swipe; it guards
-# against a one-frame tracking glitch momentarily satisfying the length test.
-MIN_PATH_TIME = 0.15
-
-# The displacement sum is meaningless with only a handful of points.
-MIN_SAMPLES = 6
-
-# Index-extended margin: the index tip must be at least this much farther from
-# the wrist than its PIP joint to count as "pointing".
-_INDEX_EXTEND_MARGIN = 1.05
 
 
 @dataclass
@@ -77,12 +50,24 @@ class LockGestureResult:
     """Per-frame lock-gesture status, for the UI and the logger."""
 
     enabled: bool = True
-    pointing: bool = False
-    progress: float = 0.0          # 0..1 fraction of the required travel
-    shape_ok: bool = False         # straightness gate satisfied
-    triggered: bool = False        # True only on the frame the lock fires
-    center: Optional[np.ndarray] = None   # midpoint of the swipe, pixels (for UI)
-    normalized_length: float = 0.0        # horizontal travel / hand length
+    gesture_active: bool = False          # True when thumb + index + pinky are up
+    progress: float = 0.0                 # 0..1 confirmation progress
+    triggered: bool = False               # True only on the frame the lock fires
+    center: Optional[np.ndarray] = None  # hand center for UI drawing
+    cooldown_remaining: float = 0.0
+
+    # Backward compatibility properties for UI and callers
+    @property
+    def pointing(self) -> bool:
+        return self.gesture_active
+
+    @property
+    def shape_ok(self) -> bool:
+        return self.gesture_active
+
+    @property
+    def normalized_length(self) -> float:
+        return 1.0 if self.gesture_active else 0.0
 
 
 def lock_workstation() -> bool:
@@ -115,143 +100,160 @@ def lock_workstation() -> bool:
 
 class LineLockDetector:
     """
-    Detects a horizontal swipe of the index fingertip.
+    Detects the 'Thumb + Index + Pinky Up' (🤟) pose to lock the workstation.
 
-    One instance per session. Feed it every frame's HandData via update(); when
-    the returned result.triggered is True, the caller locks the screen (see
-    main.py). Holds its own path history and cooldown; reset() clears them.
+    When thumb, index, and pinky are extended and middle and ring are folded,
+    locks the screen instantly.
     """
 
     def __init__(self, config: Config):
         self.config = config
-        self._samples: Deque[Tuple[float, np.ndarray]] = deque()
         self._cooldown_until: float = 0.0
+        self._pose_since: Optional[float] = None
+        self._latched: bool = False
 
     def reset(self) -> None:
-        """Forget the current path (called when the hand is lost)."""
-        self._samples.clear()
+        """Reset gesture detection state."""
+        self._pose_since = None
+        self._latched = False
 
-    def update(self, hand: HandData, now: float) -> LockGestureResult:
-        """Advance the detector by one frame."""
+    def update(
+        self,
+        hand: HandData,
+        now: float,
+        suppressed: bool = False,
+    ) -> LockGestureResult:
+        """
+        Advance the detector by one frame.
+
+        Parameters:
+            hand: Current frame's hand tracking data.
+            now: Monotonic timestamp in seconds.
+            suppressed: When True, the detector is immediately reset and silenced.
+                        Used to disable lock gesture during five-finger pinch/gather
+                        or whenever non-lock fingers are active.
+        """
         cfg = self.config
 
-        if not cfg.lock_gesture_enabled:
-            self._samples.clear()
-            return LockGestureResult(enabled=False)
+        if not cfg.lock_gesture_enabled or suppressed:
+            self._pose_since = None
+            self._latched = False
+            return LockGestureResult(enabled=cfg.lock_gesture_enabled, gesture_active=False)
 
-        # In cooldown after a lock: ignore input and rebuild from scratch.
+        # In cooldown after a lock: ignore input
         if now < self._cooldown_until:
-            self._samples.clear()
-            return LockGestureResult()
+            self._pose_since = None
+            cooldown_rem = max(0.0, self._cooldown_until - now)
+            return LockGestureResult(
+                enabled=True,
+                gesture_active=False,
+                cooldown_remaining=cooldown_rem,
+            )
 
-        if not (hand.detected and self._is_pointing(hand)):
-            # Collect a path only while pointing, so a pinch drag (the
-            # brightness gesture) is never mistaken for the start of a swipe.
-            self._samples.clear()
-            return LockGestureResult(pointing=False)
+        is_pose = hand.detected and self._is_lock_pose(hand)
 
-        self._samples.append(
-            (now, np.asarray(hand.index_tip, dtype=np.float64).copy()))
-        self._prune(now)
+        if not is_pose:
+            self._pose_since = None
+            self._latched = False
+            return LockGestureResult(enabled=True, gesture_active=False)
 
-        if len(self._samples) < MIN_SAMPLES:
-            return LockGestureResult(pointing=True)
-
-        pts = np.array([p for _, p in self._samples], dtype=np.float64)
-        scale = hand.hand_scale if hand.hand_scale > 0.0 else 1.0
-
-        # Horizontal displacement in hand-lengths
-        x_min, x_max = float(pts[:, 0].min()), float(pts[:, 0].max())
-        horizontal = (x_max - x_min) / scale
-
-        # Vertical deviation: max spread from starting Y
-        y_start = float(pts[0, 1])
-        y_deviations = np.abs(pts[:, 1] - y_start)
-        max_vertical = float(y_deviations.max()) / scale
-
-        # Straightness check: vertical deviation must be small relative
-        # to horizontal travel
-        straight_ok = (
-            horizontal > 0.0
-            and max_vertical <= cfg.lock_line_max_vertical_ratio * horizontal
+        center = (
+            hand.landmarks[INDEX_TIP].copy()
+            if hand.landmarks is not None
+            else hand.index_tip.copy()
         )
 
-        # Length check
-        length_ok = horizontal >= cfg.lock_line_min_length
+        # If already triggered for this gesture instance, wait until released
+        if self._latched:
+            return LockGestureResult(
+                enabled=True,
+                gesture_active=True,
+                progress=1.0,
+                triggered=False,
+                center=center,
+            )
 
-        shape_ok = straight_ok and length_ok
+        if self._pose_since is None:
+            self._pose_since = now
 
-        required = max(1e-6, cfg.lock_line_min_length)
-        progress = min(1.0, horizontal / required) if straight_ok else 0.0
+        hold_time = getattr(cfg, "lock_hold_time", 0.05)
+        elapsed = now - self._pose_since
+        progress = 1.0 if hold_time <= 0 else min(1.0, elapsed / max(1e-6, hold_time))
 
-        span = self._samples[-1][0] - self._samples[0][0]
-
-        triggered = (
-            shape_ok
-            and span >= MIN_PATH_TIME
-        )
+        triggered = elapsed >= hold_time
 
         if triggered:
-            self._cooldown_until = now + cfg.lock_line_cooldown
-            self._samples.clear()
-            log.debug("Swipe recognised: travel=%.2f hand-lengths, "
-                      "v_ratio=%.2f",
-                      horizontal,
-                      max_vertical / horizontal if horizontal > 0 else 0)
-
-        # Midpoint of the swipe for UI drawing
-        center = pts.mean(axis=0) if len(pts) > 0 else None
+            self._latched = True
+            cooldown = getattr(
+                cfg, "lock_cooldown", getattr(cfg, "lock_line_cooldown", 3.0)
+            )
+            self._cooldown_until = now + cooldown
+            self._pose_since = None
+            log.info("Thumb + Index + Pinky (🤟) lock gesture recognized → locking workstation")
 
         return LockGestureResult(
-            pointing=True,
+            enabled=True,
+            gesture_active=True,
             progress=progress,
-            shape_ok=shape_ok,
             triggered=triggered,
             center=center,
-            normalized_length=horizontal,
         )
 
-    # -- helpers ------------------------------------------------------------
-    def _prune(self, now: float) -> None:
-        window = self.config.lock_line_window
-        while self._samples and (now - self._samples[0][0]) > window:
-            self._samples.popleft()
-
-    def _is_pointing(self, hand: HandData) -> bool:
+    def _is_lock_pose(self, hand: HandData) -> bool:
         """
-        True when the hand is an index-finger point: index extended, the other
-        fingers curled.
-
-        Uses distance-from-wrist, which is orientation independent: an extended
-        finger's tip is farther from the wrist than its PIP joint, while a
-        curled finger's tip folds back and comes closer.
+        True when index, thumb, and pinky are UP (extended),
+        and middle and ring are DOWN (curled/folded).
         """
-        if not self.config.lock_require_pointing:
-            return True
+        if not hand.detected or hand.landmarks is None:
+            return False
+
+        # Guard 1: Five-finger gather or pinch must never trigger lock
+        is_gathered, _, _ = detect_five_finger_gather(hand)
+        if is_gathered:
+            return False
+
+        # Guard 2: High-level finger states: thumb=True, index=True, pinky=True, middle=False, ring=False
+        fs = detect_finger_states(hand)
+        if fs is not None:
+            if not (fs.thumb and fs.index and fs.pinky and not fs.middle and not fs.ring):
+                return False
 
         lm = hand.landmarks
-        if lm is None:
-            # No landmarks (e.g. a synthetic minimal hand): the pose cannot be
-            # evaluated, so do not block. Real tracking always supplies them.
-            return True
-
         wrist = lm[WRIST]
 
-        def extended(tip_i: int, pip_i: int, margin: float = 1.0) -> bool:
+        def extended(tip_i: int, pip_i: int, margin: float = 1.05) -> bool:
             d_tip = np.linalg.norm(lm[tip_i] - wrist)
             d_pip = np.linalg.norm(lm[pip_i] - wrist)
             return d_tip > d_pip * margin
 
-        index_out = extended(INDEX_TIP, INDEX_PIP, _INDEX_EXTEND_MARGIN)
-        curled = sum(
-            not extended(tip_i, pip_i)
-            for tip_i, pip_i in (
-                (MIDDLE_TIP, MIDDLE_PIP),
-                (RING_TIP, RING_PIP),
-                (PINKY_TIP, PINKY_PIP),
-            )
-        )
-        # Index clearly out and at least two of the remaining fingers curled --
-        # lenient enough for a natural point (the pinky often drifts) yet
-        # distinct from an open hand (nothing curled) or a pinch (index in).
-        return index_out and curled >= 2
+        # Index and Pinky MUST be extended
+        if not extended(INDEX_TIP, INDEX_PIP):
+            return False
+        if not extended(PINKY_TIP, PINKY_PIP):
+            return False
+
+        # Middle and Ring MUST be folded (curled)
+        if extended(MIDDLE_TIP, MIDDLE_PIP, 1.0):
+            return False
+        if extended(RING_TIP, RING_PIP, 1.0):
+            return False
+
+        # Thumb MUST be extended outward (not tucked/folded into palm)
+        if len(lm) > THUMB_TIP:
+            cmc = lm[THUMB_CMC]
+            d_tip = float(np.linalg.norm(lm[THUMB_TIP] - cmc))
+            d_ip = float(np.linalg.norm(lm[THUMB_IP] - cmc))
+            if d_ip > 1e-4 and d_tip <= d_ip * 1.05:
+                return False
+
+        # Thumb and index must not be pinched together
+        scale = hand.hand_scale if hand.hand_scale > 0.0 else 100.0
+        gap = float(np.linalg.norm(lm[THUMB_TIP] - lm[INDEX_TIP]))
+        if (gap / scale) < 0.35:
+            return False
+
+        return True
+
+
+# Alias for backward compatibility
+LockGestureDetector = LineLockDetector

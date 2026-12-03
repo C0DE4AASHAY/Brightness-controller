@@ -117,6 +117,8 @@ class UIRenderer:
                 self._draw_notification(frame, f"Window Switch: {desc}", GREEN)
             elif mgr_result.app_launch.triggered:
                 self._draw_notification(frame, "Launching YouTube...", GREEN)
+            elif mgr_result.lock.triggered:
+                self._draw_notification(frame, "Workstation Locked!", RED)
 
         if self.config.debug_mode:
             self._draw_debug(frame, hand, gesture, brightness, lock, mgr_result)
@@ -191,42 +193,20 @@ class UIRenderer:
         self, frame: np.ndarray, hand: HandData, lock: Optional[LockGestureResult]
     ) -> None:
         """
-        Swipe-to-lock feedback near the pointing fingertip.
-
-        A horizontal progress bar fills as the fingertip sweeps sideways;
-        when it completes, the screen locks. Nothing is drawn unless the hand
-        is currently in a pointing pose, so it stays out of the way during
-        normal brightness control.
+        Feedback for the Thumb + Index + Pinky (🤟) screen lock gesture.
         """
-        if lock is None or not lock.pointing:
+        if lock is None or not lock.gesture_active:
             return
 
         tip = _pt(hand.index_tip)
         color = RED if lock.progress >= 1.0 else AMBER
 
-        # Horizontal progress bar below the fingertip
-        bar_w = 60
-        bar_h = 8
-        bar_x = tip[0] - bar_w // 2
-        bar_y = tip[1] + 20
+        # Draw lock indicator near the extended fingertip
+        cv2.putText(frame, "LOCK 🤟", (tip[0] + 16, tip[1] - 10), FONT, 0.55, color, 2, cv2.LINE_AA)
 
-        # Background
-        cv2.rectangle(frame, (bar_x, bar_y),
-                      (bar_x + bar_w, bar_y + bar_h), DARK, -1)
-        # Filled portion
+        # Small confirmation arc around index fingertip
         if lock.progress > 0.0:
-            fill_w = int(bar_w * max(0.0, min(1.0, lock.progress)))
-            if fill_w > 0:
-                cv2.rectangle(frame, (bar_x, bar_y),
-                              (bar_x + fill_w, bar_y + bar_h), color, -1)
-        # Border
-        cv2.rectangle(frame, (bar_x, bar_y),
-                      (bar_x + bar_w, bar_y + bar_h), GREY, 1)
-
-        if lock.progress > 0.1:
-            cv2.putText(frame, f"LOCK {int(lock.progress * 100)}%",
-                        (tip[0] + 18, tip[1] - 12), FONT, 0.45, color, 1,
-                        cv2.LINE_AA)
+            self._draw_arc(frame, tip, 18, lock.progress, color)
 
     # -- panels -------------------------------------------------------------
     def _draw_status_panel(

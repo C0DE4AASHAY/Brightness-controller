@@ -93,16 +93,20 @@ SPREAD_HOLD_TIME = 0.25         # seconds the spread must be held.
 SPREAD_BRIGHTNESS = 100         # Brightness to snap to.
 
 # ---------------------------------------------------------------------------
-# "SWIPE TO LOCK" GESTURE  ->  lock the workstation (Windows LockWorkStation).
+# "THUMB + INDEX + PINKY (🤟) TO LOCK" GESTURE -> lock workstation (Win+L)
 # ---------------------------------------------------------------------------
-# Point with your index finger and swipe horizontally in the air to lock the
-# screen. Fully independent of the brightness gestures -- see lock_gesture.py.
+# Extend thumb, index, and pinky (with middle and ring folded) to lock the
+# workstation instantly. Replaces the old finger swipe.
 LOCK_GESTURE_ENABLED = True      # Toggle at runtime with 'l', or --no-lock-gesture.
-LOCK_REQUIRE_POINTING = True     # Only detect while the hand is an index point.
-LOCK_LINE_MIN_LENGTH = 0.8       # Min horizontal travel in hand-lengths to trigger.
-LOCK_LINE_MAX_VERTICAL_RATIO = 0.35  # Max |vertical| / horizontal. Rejects non-straight.
-LOCK_LINE_WINDOW = 1.5           # Seconds the swipe must be completed within.
-LOCK_LINE_COOLDOWN = 3.0         # Seconds the gesture is ignored after it fires.
+LOCK_HOLD_TIME = 0.05            # Seconds the pose must be held to lock (0.05s = instant ~2 frames).
+LOCK_COOLDOWN = 3.0              # Seconds the gesture is ignored after it fires.
+
+# Backward compatibility aliases
+LOCK_REQUIRE_POINTING = True
+LOCK_LINE_MIN_LENGTH = 0.65
+LOCK_LINE_MAX_VERTICAL_RATIO = 0.45
+LOCK_LINE_WINDOW = 1.0
+LOCK_LINE_COOLDOWN = LOCK_COOLDOWN
 
 # ---------------------------------------------------------------------------
 # MOVEMENT -> BRIGHTNESS
@@ -244,8 +248,11 @@ class Config:
     spread_hold_time: float = SPREAD_HOLD_TIME
     spread_brightness: float = SPREAD_BRIGHTNESS
 
-    # Lock gesture (swipe horizontally -> lock the screen)
+    # Lock gesture (thumb + index + pinky up -> lock the screen)
     lock_gesture_enabled: bool = LOCK_GESTURE_ENABLED
+    lock_hold_time: float = LOCK_HOLD_TIME
+    lock_cooldown: float = LOCK_COOLDOWN
+    # Backward compatibility aliases
     lock_require_pointing: bool = LOCK_REQUIRE_POINTING
     lock_line_min_length: float = LOCK_LINE_MIN_LENGTH
     lock_line_max_vertical_ratio: float = LOCK_LINE_MAX_VERTICAL_RATIO
@@ -358,14 +365,10 @@ class Config:
             errors.append("PROCESS_WIDTH below 160 breaks hand detection.")
         if self.min_delta_time <= 0 or self.max_delta_time <= self.min_delta_time:
             errors.append("Require 0 < MIN_DELTA_TIME < MAX_DELTA_TIME.")
-        if self.lock_line_min_length <= 0:
-            errors.append("LOCK_LINE_MIN_LENGTH must be > 0.")
-        if self.lock_line_max_vertical_ratio <= 0:
-            errors.append("LOCK_LINE_MAX_VERTICAL_RATIO must be > 0.")
-        if self.lock_line_window <= 0:
-            errors.append("LOCK_LINE_WINDOW must be > 0.")
-        if self.lock_line_cooldown < 0:
-            errors.append("LOCK_LINE_COOLDOWN must be >= 0.")
+        if self.lock_hold_time < 0:
+            errors.append("LOCK_HOLD_TIME must be >= 0.")
+        if self.lock_cooldown < 0:
+            errors.append("LOCK_COOLDOWN must be >= 0.")
         if self.window_switch_min_distance <= 0:
             errors.append("WINDOW_SWITCH_MIN_DISTANCE must be > 0.")
         if self.window_switch_cooldown < 0:

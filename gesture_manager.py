@@ -132,16 +132,13 @@ class GestureManager:
                 active_gesture="PAUSED",
             )
 
-        # 1. Brightness gesture (highest priority, always runs)
-        brightness_result = self.brightness_controller.update(hand, dt, now)
-
-        # 2. Lock gesture (independent, always runs)
-        lock_result = self.lock_detector.update(hand, now)
-
-        # 3. Finger state detection (for new gestures)
+        # 1. Finger state detection (needed by downstream detectors)
         finger_states = detect_finger_states(hand) if hand.detected else None
 
-        # 4. Window switching: runs on 5-finger gather or horizontal swipe
+        # 2. Brightness gesture (highest priority)
+        brightness_result = self.brightness_controller.update(hand, dt, now)
+
+        # 3. Window switching: runs on 5-finger gather or horizontal swipe
         window_result = self.window_switcher.update(
             hand,
             pinch_active=brightness_result.pinch_active,
@@ -155,11 +152,31 @@ class GestureManager:
             brightness_result.brightness_set = None
             self.brightness_controller.reset(hard=False)
 
-        # 5. App launcher: runs when no brightness control is active
-        #    and no pinch is happening (open hand gesture)
+        # 4. Lock gesture: Thumb + Index + Pinky extended, Middle + Ring folded (🤟)
+        # Suppressed if five-finger gather or brightness pinch is active.
+        is_lock_pose = (
+            finger_states is not None
+            and finger_states.thumb
+            and finger_states.index
+            and finger_states.pinky
+            and not finger_states.middle
+            and not finger_states.ring
+        )
+        suppress_lock = (
+            window_result.five_finger_active
+            or brightness_result.pinch_active
+            or (hand.detected and not is_lock_pose)
+        )
+        lock_result = self.lock_detector.update(
+            hand, now, suppressed=suppress_lock
+        )
+
+        # 5. App launcher: runs when no other gesture is active
+        #    (specifically when middle finger is extended and others folded)
         app_result = AppLaunchResult(enabled=False)
         if (
             not window_result.five_finger_active
+            and not lock_result.pointing
             and brightness_result.state in (
                 GestureState.IDLE,
                 GestureState.PINCH_RELEASED,
@@ -217,7 +234,8 @@ class GestureManager:
         if app.gesture_active:
             progress = int(app.confirmation_progress * 100)
             return f"YouTube ({progress}%)"
-        if lock.pointing:
-            return "Pointing"
+        if lock.gesture_active:
+            pct = int(lock.progress * 100)
+            return f"Lock 🤟 ({pct}%)"
 
         return "Idle"

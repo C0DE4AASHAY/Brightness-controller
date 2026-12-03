@@ -21,6 +21,7 @@ from config import Config
 from gesture_controller import GestureController, GestureState
 from hand_tracker import (
     HandData,
+    HandTracker,
     INDEX_PIP,
     INDEX_TIP,
     MIDDLE_PIP,
@@ -70,20 +71,14 @@ def make_hand(
 
 
 def make_lock_hand(
-    index_tip: Tuple[float, float],
+    index_tip: Tuple[float, float] = (320.0, 240.0),
     scale: float = 120.0,
     pointing: bool = True,
 ) -> HandData:
     """
-    A hand whose index fingertip sits at `index_tip`, with a landmark set that
-    reads as either a pointing pose (index extended, the others curled) or an
-    open hand (all fingers extended).
-
-    Only the landmarks the lock detector inspects need to be meaningful. Each
-    finger is laid out along the wrist->fingertip ray: an extended finger
-    reaches past its PIP joint, a curled one folds back nearer the wrist. The
-    wrist is parked a fixed offset from the tip, so the pose reads the same
-    wherever the fingertip is on its path.
+    A hand configured for the lock gesture:
+    When pointing=True: Thumb, Index, Pinky extended; Middle, Ring folded (🤟).
+    When pointing=False: Open hand with all fingers extended.
     """
     tip = np.asarray(index_tip, dtype=np.float64)
     wrist = tip + np.array([0.0, 3.0 * scale], dtype=np.float64)
@@ -91,27 +86,42 @@ def make_lock_hand(
 
     lm = np.tile(wrist, (NUM_LANDMARKS, 1)).astype(np.float64)
     lm[WRIST] = wrist
-    lm[INDEX_TIP] = tip
-    lm[INDEX_PIP] = wrist + 0.5 * reach       # tip is farther -> index extended
 
+    # Index: extended
+    lm[INDEX_TIP] = tip
+    lm[INDEX_PIP] = wrist + 0.5 * reach
+
+    # Middle and Ring: folded when pointing (🤟), extended when open
     for tip_i, pip_i in ((MIDDLE_TIP, MIDDLE_PIP),
-                         (RING_TIP, RING_PIP),
-                         (PINKY_TIP, PINKY_PIP)):
+                         (RING_TIP, RING_PIP)):
         if pointing:
-            lm[tip_i] = wrist + 0.30 * reach  # tip nearer the wrist -> curled
+            lm[tip_i] = wrist + 0.30 * reach  # nearer wrist = folded
             lm[pip_i] = wrist + 0.55 * reach
         else:
-            lm[tip_i] = wrist + 0.95 * reach  # tip past the PIP -> extended
+            lm[tip_i] = wrist + 0.95 * reach  # past PIP = extended
             lm[pip_i] = wrist + 0.60 * reach
+
+    # Pinky: extended in 🤟 pose, and in open hand
+    lm[PINKY_TIP] = wrist + 0.95 * reach
+    lm[PINKY_PIP] = wrist + 0.50 * reach
+
+    # Thumb: extended outward in 🤟 pose, and in open hand
+    from hand_tracker import THUMB_CMC, THUMB_MCP, THUMB_IP, THUMB_TIP
+    lm[THUMB_CMC] = wrist + 0.10 * reach
+    lm[THUMB_MCP] = wrist + 0.20 * reach
+    lm[THUMB_IP] = wrist + 0.30 * reach
+    lm[THUMB_TIP] = wrist + 0.45 * reach      # extended outward
+
+    raw_dist = float(np.linalg.norm(lm[THUMB_TIP] - tip))
 
     return HandData(
         detected=True,
-        thumb_tip=wrist,                      # thumb parked; irrelevant here
+        thumb_tip=lm[THUMB_TIP].copy(),
         index_tip=tip,
         wrist=wrist,
         hand_scale=scale,
-        raw_distance=float(np.linalg.norm(reach)),
-        normalized_distance=0.9,              # neither a pinch nor a spread
+        raw_distance=raw_dist,
+        normalized_distance=raw_dist / scale,
         landmarks=lm,
     )
 
@@ -416,99 +426,96 @@ def check_config_validation() -> str:
     raise AssertionError("validate() accepted an inverted hysteresis band")
 
 
-def _run_lock(det: LineLockDetector, points, scale: float,
+def _run_lock(det: LineLockDetector, frames: int = 15, scale: float = 120.0,
               pointing: bool = True) -> int:
-    """Feed a fingertip path through the detector; return the trigger count."""
+    """Feed frames through the detector; return the trigger count."""
     now = 0.0
     triggers = 0
-    for x, y in points:
-        result = det.update(make_lock_hand((x, y), scale, pointing), now)
+    hand = make_lock_hand((320.0, 240.0), scale, pointing=pointing)
+    for _ in range(frames):
+        result = det.update(hand, now)
         triggers += int(result.triggered)
         now += FRAME_DT
     return triggers
 
 
-def check_swipe_locks_once() -> str:
-    """Lock 1: a full horizontal swipe fires the lock exactly once."""
+def check_thumb_index_pinky_locks_instantly() -> str:
+    """Lock 1: Thumb + Index + Pinky (🤟) locks the screen instantly."""
     cfg = Config()
     det = LineLockDetector(cfg)
     scale = 120.0
-    # Swipe 1.2 hand-lengths to the right (well above min_length of 0.8)
-    x_start = 320.0 - 0.6 * scale
-    x_end = 320.0 + 0.6 * scale
-    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
-    triggers = _run_lock(det, pts, scale)
+    # Feed 30 frames of the 🤟 gesture (1 second)
+    triggers = _run_lock(det, frames=30, scale=scale, pointing=True)
     assert triggers == 1, f"expected exactly one lock, got {triggers}"
-    return "one full swipe -> exactly one lock"
+    return "Thumb+Index+Pinky (🤟) locks instantly (single-shot latched)"
 
 
-def check_vertical_does_not_lock() -> str:
-    """Lock 2: a vertical swipe must never lock (straightness gate)."""
+def check_peace_sign_does_not_lock() -> str:
+    """Lock 2: Peace sign (Index + Middle) must never lock."""
     cfg = Config()
     det = LineLockDetector(cfg)
-    scale = 120.0
-    # Vertical motion covers 1.5 hand-lengths but no horizontal travel
-    pts = vertical_swipe_path(40, 320.0, 240.0 - 0.75 * scale,
-                              240.0 + 0.75 * scale)
-    triggers = _run_lock(det, pts, scale)
-    assert triggers == 0, f"a vertical swipe locked the screen {triggers} time(s)"
-    return "vertical swipe -> no lock (straightness gate)"
+    hand = _make_full_hand((320.0, 240.0), middle_extended=True, index_extended=True,
+                           ring_extended=False, pinky_extended=False)
+    triggers = 0
+    now = 0.0
+    for _ in range(30):
+        res = det.update(hand, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+    assert triggers == 0, f"peace sign triggered lock {triggers} time(s)"
+    return "peace sign -> no lock"
 
 
-def check_open_hand_swipe_ignored() -> str:
-    """Lock 3: only a pointing hand arms the gesture, not an open one."""
+def check_open_hand_does_not_lock() -> str:
+    """Lock 3: An open hand (all fingers extended) must never lock."""
     cfg = Config()
     det = LineLockDetector(cfg)
-    scale = 120.0
-    x_start = 320.0 - 0.6 * scale
-    x_end = 320.0 + 0.6 * scale
-    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
-    triggers = _run_lock(det, pts, scale, pointing=False)
-    assert triggers == 0, "an open hand swiping should not lock"
-    return "open-hand swipe -> no lock (pointing gate)"
+    triggers = _run_lock(det, frames=30, scale=120.0, pointing=False)
+    assert triggers == 0, f"open hand triggered lock {triggers} time(s)"
+    return "open hand -> no lock"
 
 
-def check_short_swipe_ignored() -> str:
-    """Lock 4: a swipe shorter than the length gate must not lock."""
+def check_single_index_does_not_lock() -> str:
+    """Lock 4: Pointing single index finger (no swipe) must not lock."""
     cfg = Config()
     det = LineLockDetector(cfg)
-    scale = 120.0
-    # Swipe only 0.3 hand-lengths, well under min_length of 0.8
-    x_start = 320.0 - 0.15 * scale
-    x_end = 320.0 + 0.15 * scale
-    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
-    triggers = _run_lock(det, pts, scale)
-    assert triggers == 0, "a short swipe should not lock"
-    return "sub-threshold swipe -> no lock (length gate)"
+    # Hand with only index extended, thumb and pinky folded
+    hand = _make_full_hand((320.0, 240.0), middle_extended=False, index_extended=True,
+                           ring_extended=False, pinky_extended=False)
+    triggers = 0
+    now = 0.0
+    for _ in range(30):
+        res = det.update(hand, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+    assert triggers == 0, f"pointing single index triggered lock {triggers} time(s)"
+    return "single index -> no lock"
 
 
 def check_lock_can_be_disabled() -> str:
-    """Lock 5: with the gesture disabled, even a clean swipe does nothing."""
+    """Lock 5: With the gesture disabled, even 🤟 does nothing."""
     cfg = Config()
     cfg.lock_gesture_enabled = False
     det = LineLockDetector(cfg)
-    scale = 120.0
-    x_start = 320.0 - 0.6 * scale
-    x_end = 320.0 + 0.6 * scale
-    pts = horizontal_swipe_path(40, x_start, 240.0, x_end)
-    triggers = _run_lock(det, pts, scale)
+    triggers = _run_lock(det, frames=30, scale=120.0, pointing=True)
     assert triggers == 0, "disabled lock gesture still fired"
-    return "disabled -> no lock on a clean swipe"
+    return "disabled -> no lock on 🤟 pose"
 
 
-def check_diagonal_does_not_lock() -> str:
-    """Lock 6: a diagonal swipe has too much vertical deviation to lock."""
+def check_middle_finger_does_not_lock() -> str:
+    """Lock 6: Middle finger up (YouTube gesture) must not lock."""
     cfg = Config()
     det = LineLockDetector(cfg)
-    scale = 120.0
-    # 45-degree diagonal: equal horizontal and vertical travel
-    pts = [
-        (320.0 + 1.2 * scale * i / 39, 240.0 + 1.2 * scale * i / 39)
-        for i in range(40)
-    ]
-    triggers = _run_lock(det, pts, scale)
-    assert triggers == 0, f"a diagonal swipe locked the screen {triggers} time(s)"
-    return "diagonal swipe -> no lock (straightness gate)"
+    hand = _make_full_hand((320.0, 240.0), middle_extended=True, index_extended=False,
+                           ring_extended=False, pinky_extended=False)
+    triggers = 0
+    now = 0.0
+    for _ in range(30):
+        res = det.update(hand, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+    assert triggers == 0, f"middle finger triggered lock {triggers} time(s)"
+    return "middle finger up -> no lock"
 
 
 # ---------------------------------------------------------------------------
@@ -783,6 +790,85 @@ def check_five_finger_window_switch() -> str:
         window_switcher._perform_window_switch = orig_fn
 
 
+def check_five_finger_gather_does_not_lock() -> str:
+    """Lock 7: Five fingers gathered into a cluster must never lock."""
+    cfg = Config()
+    gather_det = LineLockDetector(cfg)
+    hand = make_gathered_hand(320.0, 240.0, 120.0)
+    triggers = 0
+    now = 0.0
+    for _ in range(30):
+        res = gather_det.update(hand, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+    assert triggers == 0, f"5-finger gather triggered lock {triggers} time(s)"
+
+    # And 3 fingers extended (index + middle + ring) must not lock
+    three_det = LineLockDetector(cfg)
+    hand_three = _make_full_hand((320.0, 240.0), middle_extended=True, index_extended=True,
+                                ring_extended=True, pinky_extended=False)
+    triggers_three = 0
+    now = 0.0
+    for _ in range(30):
+        res = three_det.update(hand_three, now)
+        triggers_three += int(res.triggered)
+        now += FRAME_DT
+    assert triggers_three == 0, f"three fingers extended triggered lock {triggers_three} time(s)"
+
+    return "5-finger gather and 3-finger pose both ignored"
+
+
+def check_five_finger_pinch_disables_lock() -> str:
+    """Lock 8: suppressed parameter instantly disables and clears lock detector."""
+    cfg = Config()
+    det = LineLockDetector(cfg)
+    hand = make_lock_hand((320.0, 240.0), 120.0, pointing=True)
+
+    # With suppressed=True, even the 🤟 pose must not accumulate or lock
+    triggers = 0
+    now = 0.0
+    for _ in range(30):
+        res = det.update(hand, now, suppressed=True)
+        assert not res.gesture_active, "detector should report gesture_active=False when suppressed"
+        triggers += int(res.triggered)
+        now += FRAME_DT
+
+    assert triggers == 0, f"suppressed detector triggered lock {triggers} time(s)"
+    return "suppressed=True completely disables lock gesture"
+
+
+def check_hand_in_frame_validation() -> str:
+    """HandTracker: edge-clipped and low-confidence hands are rejected."""
+    cfg = Config()
+    tracker = HandTracker.__new__(HandTracker)
+    tracker.config = cfg
+
+    # Valid hand inside frame (0.015..0.985)
+    valid_pts = np.full((NUM_LANDMARKS, 2), 0.5)
+    valid_pts[WRIST] = [0.5, 0.7]
+    valid_pts[THUMB_TIP] = [0.4, 0.4]
+    valid_pts[INDEX_TIP] = [0.45, 0.3]
+    valid_pts[MIDDLE_TIP] = [0.5, 0.28]
+    valid_pts[RING_TIP] = [0.55, 0.3]
+    valid_pts[PINKY_TIP] = [0.6, 0.35]
+    assert tracker._is_valid_hand(valid_pts, 0.85), "clean hand inside frame should be valid"
+
+    # Wrist clipped at bottom of camera (y = 0.995)
+    edge_pts = valid_pts.copy()
+    edge_pts[WRIST] = [0.5, 0.995]
+    assert not tracker._is_valid_hand(edge_pts, 0.85), "edge-clipped wrist should be rejected"
+
+    # Fingertip cut off at top of camera (y = 0.005)
+    top_edge_pts = valid_pts.copy()
+    top_edge_pts[MIDDLE_TIP] = [0.5, 0.005]
+    assert not tracker._is_valid_hand(top_edge_pts, 0.85), "edge-clipped fingertip should be rejected"
+
+    # Low confidence score
+    assert not tracker._is_valid_hand(valid_pts, 0.30), "low-confidence hand should be rejected"
+
+    return "in-frame margins and score thresholds strictly enforced"
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -800,12 +886,15 @@ CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
     ("Spread gesture fires once", check_spread_fires_once),
     ("Open-hand movement ignored", check_unpinched_movement_is_ignored),
     ("Config validation", check_config_validation),
-    ("Lock 1  swipe locks once", check_swipe_locks_once),
-    ("Lock 2  vertical swipe ignored", check_vertical_does_not_lock),
-    ("Lock 3  open-hand swipe ignored", check_open_hand_swipe_ignored),
-    ("Lock 4  short swipe ignored", check_short_swipe_ignored),
+    ("Lock 1  thumb+index+pinky locks instantly", check_thumb_index_pinky_locks_instantly),
+    ("Lock 2  peace sign ignored", check_peace_sign_does_not_lock),
+    ("Lock 3  open hand ignored", check_open_hand_does_not_lock),
+    ("Lock 4  single index ignored", check_single_index_does_not_lock),
     ("Lock 5  disabled lock ignored", check_lock_can_be_disabled),
-    ("Lock 6  diagonal swipe ignored", check_diagonal_does_not_lock),
+    ("Lock 6  middle finger ignored", check_middle_finger_does_not_lock),
+    ("Lock 7  5F gather does not lock", check_five_finger_gather_does_not_lock),
+    ("Lock 8  5F pinch suppresses lock", check_five_finger_pinch_disables_lock),
+    ("Hand in-frame edge rejection", check_hand_in_frame_validation),
     ("Finger state detection", check_finger_state_detection),
     ("App launch hold time", check_app_launch_hold_time),
     ("App launch cooldown", check_app_launch_cooldown),

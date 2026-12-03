@@ -316,8 +316,8 @@ class Application:
                 "Press q" if self.config.show_ui else "Press q or Ctrl+C",
             )
         if self.config.lock_gesture_enabled:
-            log.info("Lock gesture on: point your index finger and swipe "
-                     "horizontally to lock the screen.")
+            log.info("Lock gesture on: extend thumb, index, and pinky (🤟) "
+                     "to lock the screen instantly.")
         if self.config.debug_mode:
             log.debug("Active configuration:\n%s", self.config.describe())
 
@@ -428,7 +428,7 @@ class Application:
         """
         self.gesture_mgr.reset(hard=True)
         ok = lock_workstation()
-        log.info("Swipe gesture recognised -> workstation lock %s",
+        log.info("Thumb+Index+Pinky (🤟) gesture recognised -> workstation lock %s",
                  "issued" if ok else "unavailable")
 
     def _handle_no_frame(self, dt: float) -> None:
