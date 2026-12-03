@@ -180,6 +180,8 @@ def _build_parser() -> argparse.ArgumentParser:
                            "gesture")
     gest.add_argument("--no-window-switch", action="store_true",
                       help="disable the window switching gesture")
+    gest.add_argument("--no-window-move", action="store_true",
+                      help="disable the closed-fist window movement gesture")
     gest.add_argument("--no-app-launch", action="store_true",
                       help="disable the middle-finger app launcher gesture")
 
@@ -258,6 +260,8 @@ def _apply_args(config: Config, args: argparse.Namespace) -> Config:
         config.lock_gesture_enabled = False
     if getattr(args, "no_window_switch", False):
         config.window_switch_enabled = False
+    if getattr(args, "no_window_move", False):
+        config.window_move_enabled = False
     if getattr(args, "no_app_launch", False):
         config.app_launch_enabled = False
     if args.dry_run:
@@ -394,7 +398,10 @@ class Application:
             hand = self.tracker.process(frame, dt)
 
             # --- Unified gesture processing ---
-            mgr_result = self.gesture_mgr.update(hand, dt, now)
+            frame_h, frame_w = frame.shape[:2]
+            mgr_result = self.gesture_mgr.update(
+                hand, dt, now, frame_size=(frame_w, frame_h)
+            )
             result = mgr_result.brightness
 
             if result.brightness_set is not None:

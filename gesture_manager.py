@@ -33,6 +33,7 @@ from finger_state import FingerStates, detect_finger_states
 from gesture_controller import GestureController, GestureResult, GestureState
 from hand_tracker import HandData
 from lock_gesture import LineLockDetector, LockGestureResult
+from window_mover import FistWindowController, WindowMoveResult
 from window_switcher import WindowSwitchDetector, WindowSwitchResult
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,9 @@ class GestureManagerResult:
 
     # Window switching
     window_switch: WindowSwitchResult = field(default_factory=WindowSwitchResult)
+
+    # Windowed mode & fist tracking movement
+    window_move: WindowMoveResult = field(default_factory=WindowMoveResult)
 
     # App launcher
     app_launch: AppLaunchResult = field(default_factory=AppLaunchResult)
@@ -65,6 +69,7 @@ class GestureManagerResult:
     def any_triggered(self) -> bool:
         return (
             self.window_switch.triggered
+            or self.window_move.windowed_triggered
             or self.app_launch.triggered
             or self.lock.triggered
         )
@@ -88,6 +93,7 @@ class GestureManager:
 
         # New gesture detectors
         self.window_switcher = WindowSwitchDetector(config)
+        self.window_mover = FistWindowController(config)
         self.app_launcher = AppLaunchDetector(config)
 
         # State
@@ -112,6 +118,7 @@ class GestureManager:
         self.brightness_controller.reset(hard=hard)
         self.lock_detector.reset()
         self.window_switcher.reset()
+        self.window_mover.reset()
         self.app_launcher.reset()
 
     def update(
@@ -119,6 +126,7 @@ class GestureManager:
         hand: HandData,
         dt: float,
         now: float,
+        frame_size: Optional[tuple[int, int]] = None,
     ) -> GestureManagerResult:
         """
         Process one frame through all gesture detectors.
@@ -135,25 +143,53 @@ class GestureManager:
         # 1. Finger state detection (needed by downstream detectors)
         finger_states = detect_finger_states(hand) if hand.detected else None
 
-        # 2. Brightness gesture (highest priority)
+        # 2. Brightness gesture
         brightness_result = self.brightness_controller.update(hand, dt, now)
 
-        # 3. Window switching: runs on 5-finger gather or horizontal swipe
-        window_result = self.window_switcher.update(
+        # 3. Closed Fist: Windowed mode + real-time window movement.
+        #    Do not interrupt an active brightness drag unless fist already owns tracking.
+        suppress_fist = (
+            not self.window_mover.active
+            and brightness_result.state in (
+                GestureState.CONTROLLING,
+                GestureState.NO_MOVEMENT,
+            )
+        )
+        window_move_result = self.window_mover.update(
             hand,
-            pinch_active=brightness_result.pinch_active,
-            now=now,
+            dt,
+            now,
+            suppressed=suppress_fist,
+            frame_size=frame_size,
         )
 
-        # If five fingers are gathered together, suppress brightness modification!
-        # This prevents accidental brightness drift when using the 5-finger gesture.
-        if window_result.five_finger_active:
+        # Suppress brightness when closed fist is detected/active so closing the
+        # hand cannot trigger an unwanted pinch or brightness snap.
+        if window_move_result.active or window_move_result.fist_detected:
             brightness_result.brightness_delta = 0.0
             brightness_result.brightness_set = None
             self.brightness_controller.reset(hard=False)
 
-        # 4. Lock gesture: Thumb + Index + Pinky extended, Middle + Ring folded (🤟)
-        # Suppressed if five-finger gather or brightness pinch is active.
+        # 4. Window switching: runs on Index-Only horizontal swipe (or 5-finger gather / pinch swipe)
+        suppress_switch = (
+            window_move_result.active or window_move_result.fist_detected
+        )
+        window_result = self.window_switcher.update(
+            hand,
+            pinch_active=brightness_result.pinch_active,
+            now=now,
+            suppressed=suppress_switch,
+        )
+
+        # Suppress brightness modifications & spread-snap during 5-finger gather
+        # or index-only window switching.
+        if window_result.five_finger_active or window_result.index_only_active:
+            brightness_result.brightness_delta = 0.0
+            brightness_result.brightness_set = None
+            self.brightness_controller.reset(hard=False)
+
+        # 5. Lock gesture: Thumb + Index + Pinky extended, Middle + Ring folded (🤟)
+        #    Suppressed during fist, window switch, 5-finger gather, or pinch.
         is_lock_pose = (
             finger_states is not None
             and finger_states.thumb
@@ -163,20 +199,28 @@ class GestureManager:
             and not finger_states.ring
         )
         suppress_lock = (
-            window_result.five_finger_active
+            window_move_result.active
+            or window_move_result.fist_detected
+            or window_result.five_finger_active
+            or window_result.index_only_active
             or brightness_result.pinch_active
             or (hand.detected and not is_lock_pose)
         )
         lock_result = self.lock_detector.update(
             hand, now, suppressed=suppress_lock
         )
+        if lock_result.gesture_active:
+            brightness_result.brightness_set = None
 
-        # 5. App launcher: runs when no other gesture is active
+        # 6. App launcher: runs when no other gesture is active
         #    (specifically when middle finger is extended and others folded)
         app_result = AppLaunchResult(enabled=False)
         if (
-            not window_result.five_finger_active
-            and not lock_result.pointing
+            not window_move_result.active
+            and not window_move_result.fist_detected
+            and not window_result.five_finger_active
+            and not window_result.index_only_active
+            and not lock_result.gesture_active
             and brightness_result.state in (
                 GestureState.IDLE,
                 GestureState.PINCH_RELEASED,
@@ -184,15 +228,19 @@ class GestureManager:
             and not brightness_result.pinch_active
         ):
             app_result = self.app_launcher.update(hand, now)
+        if app_result.gesture_active:
+            brightness_result.brightness_set = None
 
         # Determine active gesture name for UI
         active = self._classify_active_gesture(
-            brightness_result, window_result, app_result, lock_result, hand,
+            brightness_result, window_result, window_move_result,
+            app_result, lock_result, hand,
         )
 
         return GestureManagerResult(
             brightness=brightness_result,
             window_switch=window_result,
+            window_move=window_move_result,
             app_launch=app_result,
             lock=lock_result,
             finger_states=finger_states,
@@ -204,6 +252,7 @@ class GestureManager:
     def _classify_active_gesture(
         brightness: GestureResult,
         window: WindowSwitchResult,
+        window_move: WindowMoveResult,
         app: AppLaunchResult,
         lock: LockGestureResult,
         hand: HandData,
@@ -213,10 +262,18 @@ class GestureManager:
 
         if window.triggered:
             return f"Window Switch ({window.trigger_type})"
+        if window_move.windowed_triggered:
+            return "Windowed Mode"
         if app.triggered:
             return "YouTube Launch"
         if lock.triggered:
             return "Screen Lock"
+
+        if window_move.active:
+            return "Move Window (Fist)"
+        if window_move.fist_detected:
+            pct = int(window_move.confirm_progress * 100)
+            return f"Fist ({pct}%)"
 
         if window.five_finger_active:
             pct = int(window.gather_progress * 100)
@@ -229,6 +286,10 @@ class GestureManager:
         if brightness.state is GestureState.PINCH_DETECTED:
             return "Pinch Detected"
 
+        if window.index_only_active:
+            if window.swiping:
+                return f"Index Swipe ({int(window.progress * 100)}%)"
+            return "Index Point"
         if window.swiping:
             return "Swiping..."
         if app.gesture_active:

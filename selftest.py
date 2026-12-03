@@ -35,8 +35,16 @@ from hand_tracker import (
     WRIST,
 )
 from lock_gesture import LineLockDetector
-from finger_state import FingerStates, detect_finger_states, detect_five_finger_gather
+from finger_state import (
+    FingerStates,
+    detect_finger_states,
+    detect_five_finger_gather,
+    is_closed_fist_pose,
+    is_index_only_pose,
+)
+from gesture_manager import GestureManager
 from app_launcher import AppLaunchDetector
+from window_mover import FistWindowController
 from window_switcher import WindowSwitchDetector, SwipeDirection
 
 FRAME_DT = 1.0 / 30.0
@@ -869,6 +877,261 @@ def check_hand_in_frame_validation() -> str:
     return "in-frame margins and score thresholds strictly enforced"
 
 
+def _make_fist_hand(
+    center: Tuple[float, float] = (320.0, 240.0),
+    scale: float = 120.0,
+) -> HandData:
+    """Create a realistic closed-fist hand centered around `center`."""
+    cx, cy = float(center[0]), float(center[1])
+    wrist = np.array([cx, cy + 0.7 * scale], dtype=np.float64)
+    lm = np.tile(wrist, (NUM_LANDMARKS, 1)).astype(np.float64)
+    lm[WRIST] = wrist
+
+    from hand_tracker import (
+        INDEX_MCP, MIDDLE_MCP, RING_MCP, PINKY_MCP,
+        THUMB_CMC, THUMB_MCP, THUMB_IP, THUMB_TIP,
+    )
+    # Rigid palm frame centered near (cx, cy)
+    lm[INDEX_MCP] = np.array([cx - 0.35 * scale, cy - 0.1 * scale])
+    lm[MIDDLE_MCP] = np.array([cx - 0.10 * scale, cy - 0.15 * scale])
+    lm[RING_MCP] = np.array([cx + 0.15 * scale, cy - 0.12 * scale])
+    lm[PINKY_MCP] = np.array([cx + 0.35 * scale, cy - 0.05 * scale])
+
+    # PIPs slightly higher than wrist, tips curled back closer to wrist than PIPs
+    for tip_i, pip_i, mx in (
+        (INDEX_TIP, INDEX_PIP, cx - 0.32 * scale),
+        (MIDDLE_TIP, MIDDLE_PIP, cx - 0.08 * scale),
+        (RING_TIP, RING_PIP, cx + 0.15 * scale),
+        (PINKY_TIP, PINKY_PIP, cx + 0.35 * scale),
+    ):
+        lm[pip_i] = np.array([mx, cy - 0.40 * scale])
+        lm[tip_i] = np.array([mx, cy + 0.15 * scale])  # curled toward palm/wrist
+
+    # Thumb tucked across the curled fingers
+    lm[THUMB_CMC] = np.array([cx - 0.42 * scale, cy + 0.35 * scale])
+    lm[THUMB_MCP] = np.array([cx - 0.45 * scale, cy + 0.10 * scale])
+    lm[THUMB_IP] = np.array([cx - 0.30 * scale, cy - 0.10 * scale])
+    lm[THUMB_TIP] = np.array([cx - 0.12 * scale, cy - 0.08 * scale])
+
+    gap = float(np.linalg.norm(lm[THUMB_TIP] - lm[INDEX_TIP]))
+    return HandData(
+        detected=True,
+        thumb_tip=lm[THUMB_TIP].copy(),
+        index_tip=lm[INDEX_TIP].copy(),
+        wrist=wrist,
+        hand_scale=scale,
+        raw_distance=gap,
+        normalized_distance=gap / scale,
+        landmarks=lm,
+    )
+
+
+class _MockWindowBackend:
+    """In-memory window backend for deterministic window-mover tests."""
+
+    def __init__(self, maximized: bool = True, rect=(200, 120, 1000, 720)):
+        self.hwnd = 101
+        self.maximized = maximized
+        self.normal_rect = rect
+        self.current_rect = (0, 0, 1920, 1080) if maximized else rect
+        self.restore_calls = 0
+        self.move_calls: List[Tuple[int, int]] = []
+        self.valid = True
+
+    def get_foreground_window(self) -> Optional[int]:
+        return self.hwnd if self.valid else None
+
+    def is_valid_window(self, hwnd: int) -> bool:
+        return self.valid and hwnd == self.hwnd
+
+    def is_maximized(self, hwnd: int) -> bool:
+        return self.maximized
+
+    def restore_window(self, hwnd: int) -> bool:
+        self.restore_calls += 1
+        self.maximized = False
+        self.current_rect = self.normal_rect
+        return True
+
+    def get_window_rect(self, hwnd: int):
+        return self.current_rect
+
+    def move_window(self, hwnd: int, x: int, y: int) -> bool:
+        w = self.current_rect[2] - self.current_rect[0]
+        h = self.current_rect[3] - self.current_rect[1]
+        self.current_rect = (x, y, x + w, y + h)
+        self.move_calls.append((x, y))
+        return True
+
+    def get_screen_metrics(self):
+        return (1920, 1080, 0, 0, 1920, 1080)
+
+
+def check_index_only_window_switch() -> str:
+    """Window switch: index-only horizontal swipe switches left/right; vertical ignored."""
+    cfg = Config()
+    cfg.window_switch_confirm_frames = 3
+    cfg.window_switch_min_distance = 0.55
+    cfg.window_switch_cooldown = 1.0
+    det = WindowSwitchDetector(cfg)
+
+    import window_switcher
+    orig_fn = window_switcher._perform_window_switch
+    switched: List[SwipeDirection] = []
+    window_switcher._perform_window_switch = lambda direction: switched.append(direction)
+
+    try:
+        scale = 120.0
+        now = 0.0
+
+        # 1. Horizontal swipe RIGHT with index only -> Alt+Tab (RIGHT)
+        for x, y in horizontal_swipe_path(25, 220.0, 200.0, 420.0):
+            hand = _make_full_hand(
+                (x, y), middle_extended=False, index_extended=True,
+                ring_extended=False, pinky_extended=False, scale=scale,
+            )
+            assert is_index_only_pose(hand)
+            det.update(hand, pinch_active=False, now=now)
+            now += FRAME_DT
+
+        assert switched == [SwipeDirection.RIGHT], f"expected [RIGHT], got {switched}"
+
+        # 2. Wait out cooldown, then vertical swipe with index only -> NO switch
+        now += cfg.window_switch_cooldown + 0.1
+        for x, y in vertical_swipe_path(25, 320.0, 150.0, 350.0):
+            hand = _make_full_hand(
+                (x, y), middle_extended=False, index_extended=True,
+                ring_extended=False, pinky_extended=False, scale=scale,
+            )
+            det.update(hand, pinch_active=False, now=now)
+            now += FRAME_DT
+
+        assert len(switched) == 1, f"vertical movement wrongly switched windows: {switched}"
+
+        # 3. Peace sign horizontal swipe -> NO switch
+        det.reset()
+        for x, y in horizontal_swipe_path(25, 220.0, 200.0, 420.0):
+            hand = _make_full_hand(
+                (x, y), middle_extended=True, index_extended=True,
+                ring_extended=False, pinky_extended=False, scale=scale,
+            )
+            det.update(hand, pinch_active=False, now=now)
+            now += FRAME_DT
+
+        assert len(switched) == 1, f"peace sign wrongly switched windows: {switched}"
+
+        # 4. Horizontal swipe LEFT with index only -> Alt+Shift+Tab (LEFT)
+        for x, y in horizontal_swipe_path(25, 420.0, 200.0, 220.0):
+            hand = _make_full_hand(
+                (x, y), middle_extended=False, index_extended=True,
+                ring_extended=False, pinky_extended=False, scale=scale,
+            )
+            det.update(hand, pinch_active=False, now=now)
+            now += FRAME_DT
+
+        assert switched == [SwipeDirection.RIGHT, SwipeDirection.LEFT], \
+            f"expected [RIGHT, LEFT], got {switched}"
+
+        return "index-only right/left switches; vertical & multi-finger ignored"
+    finally:
+        window_switcher._perform_window_switch = orig_fn
+
+
+def check_closed_fist_windowed_and_move() -> str:
+    """Window mover: closed fist restores maximized window & moves smoothly without jumping."""
+    cfg = Config()
+    cfg.fist_confirm_frames = 4
+    cfg.fist_smoothing_tau = 0.02
+    backend = _MockWindowBackend(maximized=True, rect=(200, 150, 1000, 750))
+    mover = FistWindowController(cfg, backend=backend)
+
+    # Confirm pose helpers
+    fist0 = _make_fist_hand((320.0, 240.0))
+    assert is_closed_fist_pose(fist0), "closed fist should be classified as fist"
+    is_gath, _, _ = detect_five_finger_gather(fist0)
+    assert not is_gath, "closed fist must not trigger 5-finger gather"
+
+    open_hand = make_lock_hand((320.0, 120.0), scale=120.0, pointing=False)
+    assert not is_closed_fist_pose(open_hand), "open hand must not read as fist"
+
+    # 1. Confirm over 4 frames: frames 1..3 should NOT trigger yet
+    now = 0.0
+    for i in range(cfg.fist_confirm_frames - 1):
+        res = mover.update(fist0, FRAME_DT, now)
+        assert res.fist_detected and not res.active and backend.restore_calls == 0
+        now += FRAME_DT
+
+    # Frame 4 triggers windowed mode and anchors with zero jump
+    res = mover.update(fist0, FRAME_DT, now)
+    assert res.active and res.windowed_triggered, "4th fist frame should trigger windowed mode"
+    assert backend.restore_calls == 1 and not backend.maximized
+    assert backend.current_rect[:2] == (200, 150), "initial detection must not jump window"
+    assert len(backend.move_calls) == 0, "no spurious move call on anchor frame"
+    now += FRAME_DT
+
+    # 2. Stationary fist should stay stationary (deadzone)
+    for _ in range(10):
+        res = mover.update(fist0, FRAME_DT, now)
+        now += FRAME_DT
+    assert len(backend.move_calls) == 0, "stationary fist should not move window"
+
+    # 3. Move fist right and down -> window follows right and down
+    for step in range(1, 16):
+        fist_moved = _make_fist_hand((320.0 + step * 5.0, 240.0 + step * 3.0))
+        res = mover.update(fist_moved, FRAME_DT, now)
+        now += FRAME_DT
+
+    final_x, final_y = backend.current_rect[:2]
+    assert final_x > 250 and final_y > 180, \
+        f"window should follow fist right/down, got ({final_x}, {final_y})"
+
+    # 4. Move fist up and left -> window follows up and left
+    for step in range(15, -10, -1):
+        fist_moved = _make_fist_hand((320.0 + step * 5.0, 240.0 + step * 3.0))
+        res = mover.update(fist_moved, FRAME_DT, now)
+        now += FRAME_DT
+
+    returned_x, returned_y = backend.current_rect[:2]
+    assert returned_x < 200 and returned_y < 150, \
+        f"window should follow fist left/up, got ({returned_x}, {returned_y})"
+
+    return f"restored once, zero jump, tracked to ({final_x},{final_y}) -> ({returned_x},{returned_y})"
+
+
+def check_gesture_manager_coordination() -> str:
+    """GestureManager: index-only & closed-fist never conflict with brightness spread/pinch."""
+    cfg = Config()
+    mgr = GestureManager(cfg)
+    mgr.window_mover._backend = _MockWindowBackend(maximized=False)
+
+    # 1. Holding index finger only for > spread_hold_time must NOT trigger 100% brightness snap
+    now = 0.0
+    for _ in range(30):
+        hand = _make_full_hand(
+            (320.0, 120.0), middle_extended=False, index_extended=True,
+            ring_extended=False, pinky_extended=False, scale=120.0,
+        )
+        # Force normalized_distance above spread_start_threshold (1.15)
+        hand.normalized_distance = 1.45
+        res = mgr.update(hand, FRAME_DT, now, frame_size=(640, 480))
+        assert res.brightness.brightness_set is None, \
+            "index-only pose must not trigger 100% brightness spread snap"
+        now += FRAME_DT
+
+    # 2. Closed fist must suppress brightness delta & lock & app launch
+    mgr.reset(hard=True)
+    for i in range(10):
+        fist = _make_fist_hand((320.0, 240.0 - i * 4.0))
+        res = mgr.update(fist, FRAME_DT, now, frame_size=(640, 480))
+        assert res.brightness.brightness_delta == 0.0, \
+            "closed fist must not alter brightness"
+        assert not res.lock.triggered and not res.app_launch.triggered
+        now += FRAME_DT
+
+    assert res.window_move.active, "closed fist should become active in GestureManager"
+    return "no brightness spread/drift/lock/app conflicts across gestures"
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -899,6 +1162,9 @@ CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
     ("App launch hold time", check_app_launch_hold_time),
     ("App launch cooldown", check_app_launch_cooldown),
     ("Window switch needs pinch", check_window_switch_needs_pinch),
+    ("Window switch index-only horizontal", check_index_only_window_switch),
+    ("Closed fist windowed + move", check_closed_fist_windowed_and_move),
+    ("Gesture manager coordination", check_gesture_manager_coordination),
     ("5-finger gather detection", check_five_finger_gather_detection),
     ("5-finger window switch", check_five_finger_window_switch),
 )

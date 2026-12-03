@@ -167,19 +167,31 @@ MIN_DELTA_TIME = 1.0 / 240.0
 MAX_DELTA_TIME = 0.20
 
 # ---------------------------------------------------------------------------
-# WINDOW SWITCHING (swipe left/right while pinching, or 5-finger gather)
+# WINDOW SWITCHING (Index-only horizontal swipe, or 5-finger gather / pinch swipe)
 # ---------------------------------------------------------------------------
 WINDOW_SWITCH_ENABLED = True
-WINDOW_SWITCH_MIN_DISTANCE = 0.6     # hand-lengths of horizontal travel to trigger.
+WINDOW_SWITCH_CONFIRM_FRAMES = 3     # Consecutive index-only frames before swipe tracking starts.
+WINDOW_SWITCH_MIN_DISTANCE = 0.55    # hand-lengths of horizontal travel to trigger.
 WINDOW_SWITCH_MAX_VERTICAL_RATIO = 0.40  # max |vertical| / horizontal for straightness.
-WINDOW_SWITCH_SWIPE_WINDOW = 0.8     # seconds: path samples older than this are pruned.
-WINDOW_SWITCH_COOLDOWN = 1.5         # seconds between successive switches.
+WINDOW_SWITCH_SWIPE_WINDOW = 0.75    # seconds: path samples older than this are pruned.
+WINDOW_SWITCH_COOLDOWN = 1.2         # seconds between successive switches.
 
 # 5-finger gather: bring all 5 fingertips together to switch windows
 FIVE_FINGER_GATHER_ENABLED = True
 FIVE_FINGER_GATHER_START = 0.28      # normalized spread below which 5-finger gather starts.
 FIVE_FINGER_GATHER_RELEASE = 0.38    # normalized spread above which 5-finger gather ends.
 FIVE_FINGER_GATHER_HOLD_TIME = 0.20  # seconds held to confirm 5-finger window switch.
+
+# ---------------------------------------------------------------------------
+# WINDOWED MODE & FIST TRACKING (Closed fist -> un-maximize + drag window)
+# ---------------------------------------------------------------------------
+WINDOW_MOVE_ENABLED = True
+FIST_CONFIRM_FRAMES = 4              # Consecutive closed-fist frames to confirm.
+FIST_LOST_GRACE = 0.15               # Seconds of tracking flicker tolerance while moving window.
+FIST_MOVE_SENSITIVITY = 1.6          # Screen-widths moved per full camera-width fist travel.
+FIST_SMOOTHING_TAU = 0.05            # Seconds: exponential smoothing time constant on window pos.
+FIST_MOVE_DEADZONE_PX = 2.0          # Minimum pixel movement before issuing SetWindowPos.
+FIST_MAX_STEP_PX = 160.0             # Max per-frame window move step (prevents landmark jumps).
 
 # ---------------------------------------------------------------------------
 # APP LAUNCH (middle finger gesture → Chrome + YouTube)
@@ -261,6 +273,7 @@ class Config:
 
     # Window switching
     window_switch_enabled: bool = WINDOW_SWITCH_ENABLED
+    window_switch_confirm_frames: int = WINDOW_SWITCH_CONFIRM_FRAMES
     window_switch_min_distance: float = WINDOW_SWITCH_MIN_DISTANCE
     window_switch_max_vertical_ratio: float = WINDOW_SWITCH_MAX_VERTICAL_RATIO
     window_switch_swipe_window: float = WINDOW_SWITCH_SWIPE_WINDOW
@@ -269,6 +282,15 @@ class Config:
     five_finger_gather_start: float = FIVE_FINGER_GATHER_START
     five_finger_gather_release: float = FIVE_FINGER_GATHER_RELEASE
     five_finger_gather_hold_time: float = FIVE_FINGER_GATHER_HOLD_TIME
+
+    # Windowed mode & fist movement
+    window_move_enabled: bool = WINDOW_MOVE_ENABLED
+    fist_confirm_frames: int = FIST_CONFIRM_FRAMES
+    fist_lost_grace: float = FIST_LOST_GRACE
+    fist_move_sensitivity: float = FIST_MOVE_SENSITIVITY
+    fist_smoothing_tau: float = FIST_SMOOTHING_TAU
+    fist_move_deadzone_px: float = FIST_MOVE_DEADZONE_PX
+    fist_max_step_px: float = FIST_MAX_STEP_PX
 
     # App launch
     app_launch_enabled: bool = APP_LAUNCH_ENABLED
@@ -369,10 +391,24 @@ class Config:
             errors.append("LOCK_HOLD_TIME must be >= 0.")
         if self.lock_cooldown < 0:
             errors.append("LOCK_COOLDOWN must be >= 0.")
+        if self.window_switch_confirm_frames < 1:
+            errors.append("WINDOW_SWITCH_CONFIRM_FRAMES must be >= 1.")
         if self.window_switch_min_distance <= 0:
             errors.append("WINDOW_SWITCH_MIN_DISTANCE must be > 0.")
         if self.window_switch_cooldown < 0:
             errors.append("WINDOW_SWITCH_COOLDOWN must be >= 0.")
+        if self.fist_confirm_frames < 1:
+            errors.append("FIST_CONFIRM_FRAMES must be >= 1.")
+        if self.fist_lost_grace < 0:
+            errors.append("FIST_LOST_GRACE must be >= 0.")
+        if self.fist_move_sensitivity <= 0:
+            errors.append("FIST_MOVE_SENSITIVITY must be > 0.")
+        if self.fist_smoothing_tau < 0:
+            errors.append("FIST_SMOOTHING_TAU must be >= 0.")
+        if self.fist_move_deadzone_px < 0:
+            errors.append("FIST_MOVE_DEADZONE_PX must be >= 0.")
+        if self.fist_max_step_px <= 0:
+            errors.append("FIST_MAX_STEP_PX must be > 0.")
         if self.five_finger_gather_start >= self.five_finger_gather_release:
             errors.append("FIVE_FINGER_GATHER_START must be < FIVE_FINGER_GATHER_RELEASE.")
         if self.five_finger_gather_hold_time <= 0:

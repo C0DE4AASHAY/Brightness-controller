@@ -111,22 +111,34 @@ python main.py --no-ui            # headless performance mode
 Brightness is driven by **movement velocity**, not position. When your fingers
 stop moving, brightness stops changing — instantly.
 
-### 2. Window Switching (5-Finger Gather or Pinch + Swipe)
+### 2. Window Switching (Index Finger Only Horizontal Swipe)
 
 | Gesture | Action |
 |---------|--------|
-| **Five Fingers Together** (5-finger gather) | Switch to next window (Alt+Tab) |
-| **Swipe Right** (5-finger or pinch) | Switch to next window (Alt+Tab) |
-| **Swipe Left** (5-finger or pinch) | Switch to previous window (Alt+Shift+Tab) |
+| **Index finger only** + **Swipe Right** | Switch to next window (`Alt+Tab`) |
+| **Index finger only** + **Swipe Left** | Switch to previous window (`Alt+Shift+Tab`) |
+| **Five Fingers Together** (5-finger gather `🤌`) | Switch to next window (`Alt+Tab`) |
 
 Requirements & Behavior:
-- **5-Finger Gather**: Bring all 5 fingertips together into a cluster (like grabbing salt `🤌`). Hold briefly (~0.2s) to trigger. Brightness is automatically protected from accidental changes while gathering 5 fingers.
-- **Horizontal Swipe**: Move hand horizontally (≥0.6 hand-lengths) while pinching or gathering fingers.
-- Path must be reasonably straight (vertical deviation < 40% of horizontal travel).
-- 1.5-second cooldown between switches to prevent repeat firing.
-- Single-shot latched: open fingers to re-arm.
+- **Index Finger Only**: Extend ONLY your index finger (thumb, middle, ring, pinky folded). Confirmed across 3 consecutive frames (`WINDOW_SWITCH_CONFIRM_FRAMES`).
+- **Horizontal Movement Only**: Move index finger horizontally (≥0.55 hand-lengths). Vertical finger movement is ignored (`vertical / horizontal ≤ 0.40`).
+- **Cooldown**: 1.2-second cooldown after each switch to prevent accidental or repeated window switches.
+- **Brightness Protection**: Brightness control and spread-snap are automatically suppressed while pointing your index finger or gathering 5 fingers.
 
-### 3. YouTube Launch (Middle Finger Gesture)
+### 3. Windowed Mode & Real-Time Window Movement (Closed Fist ✊)
+
+| Gesture | Action |
+|---------|--------|
+| **Closed Fist** (all 5 fingers folded) | Un-maximize active window to **windowed mode** (never minimizes/closes) |
+| **Move Closed Fist** (left / right / up / down) | Move the active window smoothly in real time |
+
+Requirements & Behavior:
+- **Multi-frame Confirmation**: Confirmed over 4 consecutive frames (`FIST_CONFIRM_FRAMES`) to eliminate false positives.
+- **Zero Jump Anchoring**: Waits for the window to restore from maximized state and anchors the initial fist position as the reference point (`(0, 0)` delta on start).
+- **Smooth Tracking**: Uses rigid palm-center tracking (`wrist` + MCP knuckles), exponential smoothing (`FIST_SMOOTHING_TAU`), per-frame step limiting, and a spatial deadzone (`FIST_MOVE_DEADZONE_PX`) for jitter-free movement.
+- **Graceful Continuity**: Tolerates brief 1-2 frame tracking flickers without losing or jumping the window.
+
+### 4. YouTube Launch (Middle Finger Gesture)
 
 | Gesture | Action |
 |---------|--------|
@@ -139,7 +151,7 @@ Requirements:
 - Will not trigger repeatedly while the gesture is held
 - Falls back to the default browser if Chrome is not found
 
-### 4. Screen Lock (Thumb + Index + Pinky Up — 🤟)
+### 5. Screen Lock (Thumb + Index + Pinky Up — 🤟)
 
 | Gesture | Action |
 |---------|--------|

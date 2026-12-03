@@ -97,6 +97,8 @@ class UIRenderer:
             if mgr_result:
                 self._draw_app_launch_progress(frame, hand, mgr_result)
                 self._draw_five_finger_progress(frame, hand, mgr_result)
+                self._draw_index_switch_progress(frame, hand, mgr_result)
+                self._draw_fist_move_progress(frame, mgr_result)
 
         self._draw_status_panel(frame, hand, gesture, brightness, fps,
                                 mgr_result=mgr_result)
@@ -115,6 +117,8 @@ class UIRenderer:
             if mgr_result.window_switch.triggered:
                 desc = mgr_result.window_switch.trigger_type or mgr_result.window_switch.direction.value
                 self._draw_notification(frame, f"Window Switch: {desc}", GREEN)
+            elif mgr_result.window_move.windowed_triggered:
+                self._draw_notification(frame, "Windowed Mode (Fist)", CYAN)
             elif mgr_result.app_launch.triggered:
                 self._draw_notification(frame, "Launching YouTube...", GREEN)
             elif mgr_result.lock.triggered:
@@ -274,8 +278,10 @@ class UIRenderer:
             return RED
         if "Brightness" in name:
             return GREEN
-        if "Window" in name or "Swip" in name:
+        if "Window" in name or "Swip" in name or "Index" in name:
             return CYAN
+        if "Move Window" in name or "Fist" in name:
+            return BLUE
         if "YouTube" in name:
             return MAGENTA
         if "Pinch" in name or "Hold" in name:
@@ -395,6 +401,69 @@ class UIRenderer:
             cv2.LINE_AA,
         )
 
+    def _draw_index_switch_progress(
+        self,
+        frame: np.ndarray,
+        hand: HandData,
+        mgr_result: "GestureManagerResult",
+    ) -> None:
+        """Draw visual feedback near the index tip during index-only window switching."""
+        ws = mgr_result.window_switch
+        if not ws.index_only_active:
+            return
+
+        tip = _pt(hand.index_tip)
+        color = GREEN if ws.progress >= 1.0 else CYAN
+        self._draw_arc(frame, tip, 18, ws.progress, color)
+        if ws.progress > 0.05:
+            cv2.putText(
+                frame,
+                f"SWITCH {int(ws.progress * 100)}%",
+                (tip[0] + 16, tip[1] - 10),
+                FONT,
+                0.45,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+
+    def _draw_fist_move_progress(
+        self,
+        frame: np.ndarray,
+        mgr_result: "GestureManagerResult",
+    ) -> None:
+        """Draw visual feedback when a closed fist is detected / moving a window."""
+        wm = mgr_result.window_move
+        if not (wm.fist_detected or wm.active) or wm.fist_center is None:
+            return
+
+        center = _pt(wm.fist_center)
+        if wm.active:
+            cv2.circle(frame, center, 22, BLUE, 2, cv2.LINE_AA)
+            dx, dy = wm.delta_px
+            cv2.putText(
+                frame,
+                f"MOVE ({dx:+d}, {dy:+d})",
+                (center[0] + 24, center[1] - 8),
+                FONT,
+                0.45,
+                BLUE,
+                1,
+                cv2.LINE_AA,
+            )
+        else:
+            self._draw_arc(frame, center, 22, wm.confirm_progress, AMBER)
+            cv2.putText(
+                frame,
+                f"FIST {int(wm.confirm_progress * 100)}%",
+                (center[0] + 24, center[1] - 8),
+                FONT,
+                0.45,
+                AMBER,
+                1,
+                cv2.LINE_AA,
+            )
+
     @staticmethod
     def _draw_notification(frame: np.ndarray, text: str, color) -> None:
         """Brief notification banner at the top-center of the frame."""
@@ -452,12 +521,17 @@ class UIRenderer:
 
         if mgr_result is not None:
             ws = mgr_result.window_switch
+            wm = mgr_result.window_move
             al = mgr_result.app_launch
             lines.append(f"active       {mgr_result.active_gesture}")
             lines.append(
-                f"win switch   {'swipe' if ws.swiping else '-':>7}"
+                f"win switch   {'idx' if ws.index_only_active else ('swipe' if ws.swiping else '-'):>7}"
                 f"  prog {ws.progress:4.2f}"
                 f"  cd {ws.cooldown_remaining:3.1f}s")
+            lines.append(
+                f"fist move    {'ACTIVE' if wm.active else ('confirm' if wm.fist_detected else '-'):>7}"
+                f"  conf {wm.confirm_progress:4.2f}"
+                f"  d={wm.delta_px[0]:+d},{wm.delta_px[1]:+d}")
             lines.append(
                 f"app launch   "
                 f"{'YES' if al.gesture_active else '-':>7}"
