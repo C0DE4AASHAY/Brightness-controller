@@ -191,6 +191,16 @@ def is_closed_fist_pose(hand: HandData) -> bool:
     return True
 
 
+def is_open_hand_pose(hand: HandData) -> bool:
+    """
+    True when the hand is opened (index, middle, ring, and pinky extended).
+    """
+    fs = detect_finger_states(hand)
+    if fs is None:
+        return False
+    return bool(fs.index and fs.middle and fs.ring and fs.pinky)
+
+
 def get_fist_center(hand: HandData) -> Optional[np.ndarray]:
     """
     Return a rock-solid tracking point at the center of the palm/fist (pixels).

@@ -96,9 +96,9 @@ class UIRenderer:
             self._draw_lock(frame, hand, lock)
             if mgr_result:
                 self._draw_app_launch_progress(frame, hand, mgr_result)
-                self._draw_five_finger_progress(frame, hand, mgr_result)
                 self._draw_index_switch_progress(frame, hand, mgr_result)
                 self._draw_fist_move_progress(frame, mgr_result)
+                self._draw_screenshot_progress(frame, mgr_result)
 
         self._draw_status_panel(frame, hand, gesture, brightness, fps,
                                 mgr_result=mgr_result)
@@ -114,7 +114,9 @@ class UIRenderer:
 
         # Trigger notification banners
         if mgr_result:
-            if mgr_result.window_switch.triggered:
+            if mgr_result.screenshot.triggered:
+                self._draw_notification(frame, "Screenshot Saved to Desktop!", GREEN)
+            elif mgr_result.window_switch.triggered:
                 desc = mgr_result.window_switch.trigger_type or mgr_result.window_switch.direction.value
                 self._draw_notification(frame, f"Window Switch: {desc}", GREEN)
             elif mgr_result.window_move.windowed_triggered:
@@ -276,7 +278,7 @@ class UIRenderer:
     def _gesture_name_color(name: str):
         if name in ("PAUSED", "No Hand"):
             return RED
-        if "Brightness" in name:
+        if "Brightness" in name or "Screenshot" in name:
             return GREEN
         if "Window" in name or "Swip" in name or "Index" in name:
             return CYAN
@@ -359,48 +361,6 @@ class UIRenderer:
                     (center[0] + 20, center[1] - 15), FONT, 0.5,
                     color, 1, cv2.LINE_AA)
 
-    def _draw_five_finger_progress(
-        self,
-        frame: np.ndarray,
-        hand: HandData,
-        mgr_result: "GestureManagerResult",
-    ) -> None:
-        """Draw visual feedback when five fingers come together."""
-        ws = mgr_result.window_switch
-        if not ws.five_finger_active or ws.gather_centroid is None:
-            return
-
-        center = _pt(ws.gather_centroid)
-        color = GREEN if ws.gather_progress >= 1.0 else CYAN
-
-        # Draw lines from all 5 fingertips to centroid to show cluster convergence
-        if hand.landmarks is not None:
-            from hand_tracker import (
-                INDEX_TIP,
-                MIDDLE_TIP,
-                PINKY_TIP,
-                RING_TIP,
-                THUMB_TIP,
-            )
-            for tip_idx in (THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP):
-                tip_pt = _pt(hand.landmarks[tip_idx])
-                cv2.line(frame, tip_pt, center, CYAN, 1, cv2.LINE_AA)
-                cv2.circle(frame, tip_pt, 4, CYAN, -1, cv2.LINE_AA)
-
-        # Dwell progress arc around centroid
-        self._draw_arc(frame, center, 24, ws.gather_progress, color)
-        pct = int(ws.gather_progress * 100)
-        cv2.putText(
-            frame,
-            f"5F {pct}%",
-            (center[0] + 16, center[1] - 10),
-            FONT,
-            0.45,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
-
     def _draw_index_switch_progress(
         self,
         frame: np.ndarray,
@@ -464,6 +424,29 @@ class UIRenderer:
                 cv2.LINE_AA,
             )
 
+    def _draw_screenshot_progress(
+        self,
+        frame: np.ndarray,
+        mgr_result: "GestureManagerResult",
+    ) -> None:
+        """Show progress badge after the 1st close+open cycle toward screenshot."""
+        sc = mgr_result.screenshot
+        if sc.cycles_completed < 1 or sc.hand_center is None:
+            return
+
+        center = _pt(sc.hand_center)
+        self._draw_arc(frame, center, 28, sc.progress, GREEN)
+        cv2.putText(
+            frame,
+            f"SNAP {sc.cycles_completed}/2",
+            (center[0] - 32, center[1] - 34),
+            FONT,
+            0.5,
+            GREEN,
+            1,
+            cv2.LINE_AA,
+        )
+
     @staticmethod
     def _draw_notification(frame: np.ndarray, text: str, color) -> None:
         """Brief notification banner at the top-center of the frame."""
@@ -522,6 +505,7 @@ class UIRenderer:
         if mgr_result is not None:
             ws = mgr_result.window_switch
             wm = mgr_result.window_move
+            sc = mgr_result.screenshot
             al = mgr_result.app_launch
             lines.append(f"active       {mgr_result.active_gesture}")
             lines.append(
@@ -532,6 +516,10 @@ class UIRenderer:
                 f"fist move    {'ACTIVE' if wm.active else ('confirm' if wm.fist_detected else '-'):>7}"
                 f"  conf {wm.confirm_progress:4.2f}"
                 f"  d={wm.delta_px[0]:+d},{wm.delta_px[1]:+d}")
+            lines.append(
+                f"screenshot   cyc {sc.cycles_completed}/2"
+                f"  prog {sc.progress:4.2f}"
+                f"  cd {sc.cooldown_remaining:3.1f}s")
             lines.append(
                 f"app launch   "
                 f"{'YES' if al.gesture_active else '-':>7}"

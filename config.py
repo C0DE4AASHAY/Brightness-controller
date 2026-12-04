@@ -167,7 +167,7 @@ MIN_DELTA_TIME = 1.0 / 240.0
 MAX_DELTA_TIME = 0.20
 
 # ---------------------------------------------------------------------------
-# WINDOW SWITCHING (Index-only horizontal swipe, or 5-finger gather / pinch swipe)
+# WINDOW SWITCHING (Index-only horizontal swipe / pinch swipe)
 # ---------------------------------------------------------------------------
 WINDOW_SWITCH_ENABLED = True
 WINDOW_SWITCH_CONFIRM_FRAMES = 3     # Consecutive index-only frames before swipe tracking starts.
@@ -176,22 +176,25 @@ WINDOW_SWITCH_MAX_VERTICAL_RATIO = 0.40  # max |vertical| / horizontal for strai
 WINDOW_SWITCH_SWIPE_WINDOW = 0.75    # seconds: path samples older than this are pruned.
 WINDOW_SWITCH_COOLDOWN = 1.2         # seconds between successive switches.
 
-# 5-finger gather: bring all 5 fingertips together to switch windows
-FIVE_FINGER_GATHER_ENABLED = True
-FIVE_FINGER_GATHER_START = 0.28      # normalized spread below which 5-finger gather starts.
-FIVE_FINGER_GATHER_RELEASE = 0.38    # normalized spread above which 5-finger gather ends.
-FIVE_FINGER_GATHER_HOLD_TIME = 0.20  # seconds held to confirm 5-finger window switch.
-
 # ---------------------------------------------------------------------------
 # WINDOWED MODE & FIST TRACKING (Closed fist -> un-maximize + drag window)
 # ---------------------------------------------------------------------------
 WINDOW_MOVE_ENABLED = True
-FIST_CONFIRM_FRAMES = 4              # Consecutive closed-fist frames to confirm.
+FIST_CONFIRM_FRAMES = 7              # Consecutive closed-fist frames (~0.23s) to confirm.
 FIST_LOST_GRACE = 0.15               # Seconds of tracking flicker tolerance while moving window.
 FIST_MOVE_SENSITIVITY = 1.6          # Screen-widths moved per full camera-width fist travel.
 FIST_SMOOTHING_TAU = 0.05            # Seconds: exponential smoothing time constant on window pos.
 FIST_MOVE_DEADZONE_PX = 2.0          # Minimum pixel movement before issuing SetWindowPos.
 FIST_MAX_STEP_PX = 160.0             # Max per-frame window move step (prevents landmark jumps).
+
+# ---------------------------------------------------------------------------
+# SCREENSHOT (Close and open fist 2 times -> save screenshot to Desktop)
+# ---------------------------------------------------------------------------
+SCREENSHOT_ENABLED = True
+SCREENSHOT_POSE_CONFIRM_FRAMES = 2   # Consecutive frames to confirm closed/open transition.
+SCREENSHOT_SEQUENCE_TIMEOUT = 3.5    # Seconds allowed to complete 2 close+open cycles.
+SCREENSHOT_MAX_CLOSE_DURATION = 1.2  # Max hold time of one close before treating as drag, not pump.
+SCREENSHOT_COOLDOWN = 3.0            # Seconds after capture before another screenshot can fire.
 
 # ---------------------------------------------------------------------------
 # APP LAUNCH (middle finger gesture → Chrome + YouTube)
@@ -278,10 +281,6 @@ class Config:
     window_switch_max_vertical_ratio: float = WINDOW_SWITCH_MAX_VERTICAL_RATIO
     window_switch_swipe_window: float = WINDOW_SWITCH_SWIPE_WINDOW
     window_switch_cooldown: float = WINDOW_SWITCH_COOLDOWN
-    five_finger_gather_enabled: bool = FIVE_FINGER_GATHER_ENABLED
-    five_finger_gather_start: float = FIVE_FINGER_GATHER_START
-    five_finger_gather_release: float = FIVE_FINGER_GATHER_RELEASE
-    five_finger_gather_hold_time: float = FIVE_FINGER_GATHER_HOLD_TIME
 
     # Windowed mode & fist movement
     window_move_enabled: bool = WINDOW_MOVE_ENABLED
@@ -291,6 +290,13 @@ class Config:
     fist_smoothing_tau: float = FIST_SMOOTHING_TAU
     fist_move_deadzone_px: float = FIST_MOVE_DEADZONE_PX
     fist_max_step_px: float = FIST_MAX_STEP_PX
+
+    # Screenshot gesture
+    screenshot_enabled: bool = SCREENSHOT_ENABLED
+    screenshot_pose_confirm_frames: int = SCREENSHOT_POSE_CONFIRM_FRAMES
+    screenshot_sequence_timeout: float = SCREENSHOT_SEQUENCE_TIMEOUT
+    screenshot_max_close_duration: float = SCREENSHOT_MAX_CLOSE_DURATION
+    screenshot_cooldown: float = SCREENSHOT_COOLDOWN
 
     # App launch
     app_launch_enabled: bool = APP_LAUNCH_ENABLED
@@ -409,10 +415,14 @@ class Config:
             errors.append("FIST_MOVE_DEADZONE_PX must be >= 0.")
         if self.fist_max_step_px <= 0:
             errors.append("FIST_MAX_STEP_PX must be > 0.")
-        if self.five_finger_gather_start >= self.five_finger_gather_release:
-            errors.append("FIVE_FINGER_GATHER_START must be < FIVE_FINGER_GATHER_RELEASE.")
-        if self.five_finger_gather_hold_time <= 0:
-            errors.append("FIVE_FINGER_GATHER_HOLD_TIME must be > 0.")
+        if self.screenshot_pose_confirm_frames < 1:
+            errors.append("SCREENSHOT_POSE_CONFIRM_FRAMES must be >= 1.")
+        if self.screenshot_sequence_timeout <= 0:
+            errors.append("SCREENSHOT_SEQUENCE_TIMEOUT must be > 0.")
+        if self.screenshot_max_close_duration <= 0:
+            errors.append("SCREENSHOT_MAX_CLOSE_DURATION must be > 0.")
+        if self.screenshot_cooldown < 0:
+            errors.append("SCREENSHOT_COOLDOWN must be >= 0.")
         if self.app_launch_hold_time <= 0:
             errors.append("APP_LAUNCH_HOLD_TIME must be > 0.")
         if self.app_launch_cooldown < 0:

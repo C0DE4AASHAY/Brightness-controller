@@ -41,9 +41,11 @@ from finger_state import (
     detect_five_finger_gather,
     is_closed_fist_pose,
     is_index_only_pose,
+    is_open_hand_pose,
 )
 from gesture_manager import GestureManager
 from app_launcher import AppLaunchDetector
+from screenshot_gesture import ScreenshotDetector, get_desktop_directory
 from window_mover import FistWindowController
 from window_switcher import WindowSwitchDetector, SwipeDirection
 
@@ -763,37 +765,26 @@ def check_five_finger_gather_detection() -> str:
     return f"gathered={spread:.3f} open={open_spread:.3f}"
 
 
-def check_five_finger_window_switch() -> str:
-    """5-finger gather: holding five fingers together triggers window switch."""
+def check_five_finger_gather_removed() -> str:
+    """Window switch: 5-finger gather no longer switches windows/tabs."""
     cfg = Config()
-    cfg.five_finger_gather_hold_time = 0.20
-    cfg.window_switch_cooldown = 2.0
     det = WindowSwitchDetector(cfg)
 
     import window_switcher
     orig_fn = window_switcher._perform_window_switch
-    window_switcher._perform_window_switch = lambda direction: None
+    switches = []
+    window_switcher._perform_window_switch = lambda direction: switches.append(direction)
 
     try:
         hand = make_gathered_hand(320.0, 240.0, 120.0)
         now = 0.0
-        triggered_at = None
-        trigger_count = 0
-
-        # Feed 20 frames (0.66s > 0.20s hold time)
-        for _ in range(20):
+        for _ in range(30):
             res = det.update(hand, pinch_active=False, now=now)
-            if res.triggered:
-                trigger_count += 1
-                if triggered_at is None:
-                    triggered_at = now
+            assert not res.triggered, "5-finger gather should no longer trigger window switch"
             now += FRAME_DT
 
-        assert trigger_count == 1, f"expected 1 trigger, got {trigger_count}"
-        assert triggered_at is not None
-        assert triggered_at >= cfg.five_finger_gather_hold_time - FRAME_DT, \
-            f"triggered too early at {triggered_at:.3f}s"
-        return f"switched at {triggered_at:.3f}s (single-shot latched)"
+        assert len(switches) == 0, f"expected 0 switches, got {switches}"
+        return "5-finger gather window switching disabled/removed"
     finally:
         window_switcher._perform_window_switch = orig_fn
 
@@ -1132,6 +1123,90 @@ def check_gesture_manager_coordination() -> str:
     return "no brightness spread/drift/lock/app conflicts across gestures"
 
 
+def check_screenshot_double_fist_open_close() -> str:
+    """Screenshot: closing and opening fist 2 times triggers screenshot to Desktop."""
+    cfg = Config()
+    cfg.screenshot_pose_confirm_frames = 2
+    cfg.screenshot_sequence_timeout = 3.5
+    cfg.screenshot_max_close_duration = 1.2
+    cfg.screenshot_cooldown = 3.0
+
+    saved_calls: List[str] = []
+
+    def fake_capture() -> str:
+        path = r"C:\Users\test\Desktop\screenshot_test.png"
+        saved_calls.append(path)
+        return path
+
+    det = ScreenshotDetector(cfg, capture_fn=fake_capture)
+
+    fist = _make_fist_hand((320.0, 240.0))
+    open_hand = _make_full_hand(
+        (320.0, 120.0),
+        middle_extended=True,
+        index_extended=True,
+        ring_extended=True,
+        pinky_extended=True,
+    )
+    assert is_closed_fist_pose(fist)
+    assert is_open_hand_pose(open_hand)
+
+    now = 0.0
+    # Cycle 1: close (3 frames) -> open (3 frames) => should NOT trigger yet
+    for _ in range(3):
+        res = det.update(fist, now)
+        assert not res.triggered
+        now += FRAME_DT
+    for _ in range(3):
+        res = det.update(open_hand, now)
+        assert not res.triggered
+        now += FRAME_DT
+
+    assert res.cycles_completed == 1, f"expected 1 cycle completed, got {res.cycles_completed}"
+    assert len(saved_calls) == 0, "1 cycle must not trigger screenshot"
+
+    # Cycle 2: close (3 frames) -> open (3 frames) => MUST trigger exactly once
+    triggers = 0
+    for _ in range(3):
+        res = det.update(fist, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+    for _ in range(3):
+        res = det.update(open_hand, now)
+        triggers += int(res.triggered)
+        now += FRAME_DT
+
+    assert triggers == 1 and len(saved_calls) == 1, \
+        f"expected 1 screenshot trigger after 2 cycles, got {triggers}"
+
+    # Immediate repeat during cooldown must NOT trigger
+    for _ in range(2):
+        for _ in range(3):
+            res = det.update(fist, now)
+            assert not res.triggered
+            now += FRAME_DT
+        for _ in range(3):
+            res = det.update(open_hand, now)
+            assert not res.triggered
+            now += FRAME_DT
+
+    # Dragging window / long close resets sequence and does not trigger
+    now += cfg.screenshot_cooldown + 0.5
+    det.reset()
+    for _ in range(3):
+        det.update(fist, now)
+        now += FRAME_DT
+    # Simulated window drag while fist closed
+    res = det.update(fist, now, window_moved=True)
+    assert res.cycles_completed == 0 and not res.sequence_active
+
+    # Desktop path resolution works
+    desktop = get_desktop_directory()
+    assert len(desktop) > 0
+
+    return f"2x close+open captured once ({saved_calls[0]}); cooldown & drag guard ok"
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -1166,7 +1241,8 @@ CHECKS: Tuple[Tuple[str, Callable[[], str]], ...] = (
     ("Closed fist windowed + move", check_closed_fist_windowed_and_move),
     ("Gesture manager coordination", check_gesture_manager_coordination),
     ("5-finger gather detection", check_five_finger_gather_detection),
-    ("5-finger window switch", check_five_finger_window_switch),
+    ("5-finger gather switch removed", check_five_finger_gather_removed),
+    ("Screenshot 2x fist close/open", check_screenshot_double_fist_open_close),
 )
 
 

@@ -117,13 +117,12 @@ stop moving, brightness stops changing — instantly.
 |---------|--------|
 | **Index finger only** + **Swipe Right** | Switch to next window (`Alt+Tab`) |
 | **Index finger only** + **Swipe Left** | Switch to previous window (`Alt+Shift+Tab`) |
-| **Five Fingers Together** (5-finger gather `🤌`) | Switch to next window (`Alt+Tab`) |
 
 Requirements & Behavior:
 - **Index Finger Only**: Extend ONLY your index finger (thumb, middle, ring, pinky folded). Confirmed across 3 consecutive frames (`WINDOW_SWITCH_CONFIRM_FRAMES`).
 - **Horizontal Movement Only**: Move index finger horizontally (≥0.55 hand-lengths). Vertical finger movement is ignored (`vertical / horizontal ≤ 0.40`).
 - **Cooldown**: 1.2-second cooldown after each switch to prevent accidental or repeated window switches.
-- **Brightness Protection**: Brightness control and spread-snap are automatically suppressed while pointing your index finger or gathering 5 fingers.
+- **Brightness Protection**: Brightness control and spread-snap are automatically suppressed while pointing your index finger.
 
 ### 3. Windowed Mode & Real-Time Window Movement (Closed Fist ✊)
 
@@ -133,12 +132,24 @@ Requirements & Behavior:
 | **Move Closed Fist** (left / right / up / down) | Move the active window smoothly in real time |
 
 Requirements & Behavior:
-- **Multi-frame Confirmation**: Confirmed over 4 consecutive frames (`FIST_CONFIRM_FRAMES`) to eliminate false positives.
+- **Multi-frame Confirmation**: Confirmed over 7 consecutive frames (`FIST_CONFIRM_FRAMES`) to eliminate false positives and keep quick fist clenches free for screenshots.
 - **Zero Jump Anchoring**: Waits for the window to restore from maximized state and anchors the initial fist position as the reference point (`(0, 0)` delta on start).
 - **Smooth Tracking**: Uses rigid palm-center tracking (`wrist` + MCP knuckles), exponential smoothing (`FIST_SMOOTHING_TAU`), per-frame step limiting, and a spatial deadzone (`FIST_MOVE_DEADZONE_PX`) for jitter-free movement.
 - **Graceful Continuity**: Tolerates brief 1-2 frame tracking flickers without losing or jumping the window.
 
-### 4. YouTube Launch (Middle Finger Gesture)
+### 4. Take Screenshot (Close & Open Fist 2 Times ✊✋✊✋)
+
+| Gesture | Action |
+|---------|--------|
+| **Close fist → Open hand (×2)** | Take full-screen screenshot and save to Desktop |
+
+Requirements & Behavior:
+- **Double Cycle**: Close your fist and open your hand **2 times** within 3.5 seconds (`SCREENSHOT_SEQUENCE_TIMEOUT`).
+- **Saves to Desktop**: Automatically saves timestamped PNG files (`screenshot_YYYY-MM-DD_HH-MM-SS.png`) to your Windows Desktop folder asynchronously without freezing the camera feed.
+- **Drag Protection**: Dragging a window with a closed fist automatically resets the screenshot counter so window moves never trigger unintended screenshots.
+- **Visual Feedback**: Displays `SNAP 1/2` progress after the first cycle and `Screenshot Saved to Desktop!` when captured, with a 3.0-second cooldown.
+
+### 5. YouTube Launch (Middle Finger Gesture)
 
 | Gesture | Action |
 |---------|--------|
@@ -151,7 +162,7 @@ Requirements:
 - Will not trigger repeatedly while the gesture is held
 - Falls back to the default browser if Chrome is not found
 
-### 5. Screen Lock (Thumb + Index + Pinky Up — 🤟)
+### 6. Screen Lock (Thumb + Index + Pinky Up — 🤟)
 
 | Gesture | Action |
 |---------|--------|

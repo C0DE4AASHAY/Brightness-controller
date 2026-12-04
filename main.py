@@ -182,6 +182,8 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="disable the window switching gesture")
     gest.add_argument("--no-window-move", action="store_true",
                       help="disable the closed-fist window movement gesture")
+    gest.add_argument("--no-screenshot", action="store_true",
+                      help="disable the double fist close/open screenshot gesture")
     gest.add_argument("--no-app-launch", action="store_true",
                       help="disable the middle-finger app launcher gesture")
 
@@ -262,6 +264,8 @@ def _apply_args(config: Config, args: argparse.Namespace) -> Config:
         config.window_switch_enabled = False
     if getattr(args, "no_window_move", False):
         config.window_move_enabled = False
+    if getattr(args, "no_screenshot", False):
+        config.screenshot_enabled = False
     if getattr(args, "no_app_launch", False):
         config.app_launch_enabled = False
     if args.dry_run:

@@ -7,16 +7,11 @@ Window / application switching via gestures:
    → Move right: next application (Alt+Tab).
    → Vertical finger movement is ignored.
 
-2. Gesture: Five Fingers Come Together (5-Finger Gather)
-   → Touch all five fingertips together into a cluster.
-   → Switches to the next application (Alt+Tab).
-
-3. Gesture: Swipe Left / Right while pinching
+2. Gesture: Swipe Left / Right while pinching
    → Switch to previous / next application.
 
 Guards against accidental triggers:
   * Multi-frame pose confirmation (WINDOW_SWITCH_CONFIRM_FRAMES) for index-only.
-  * Minimum gather hold time (multi-frame confirmation) for 5-finger gather.
   * Minimum horizontal swipe distance (in hand-lengths) and directional consistency.
   * Minimum time window -- a one-frame glitch cannot trigger.
   * Cooldown after each switch to prevent rapid repeated switching.
@@ -37,7 +32,7 @@ from typing import Deque, Optional, Tuple
 import numpy as np
 
 from config import Config
-from finger_state import detect_five_finger_gather, is_index_only_pose
+from finger_state import is_index_only_pose
 from hand_tracker import HandData
 
 log = logging.getLogger(__name__)
@@ -56,14 +51,11 @@ class WindowSwitchResult:
     enabled: bool = True
     pinch_active: bool = False
     index_only_active: bool = False
-    five_finger_active: bool = False
-    gather_progress: float = 0.0      # 0..1 progress through 5-finger hold time
-    gather_centroid: Optional[np.ndarray] = None
     swiping: bool = False
     direction: SwipeDirection = SwipeDirection.NONE
     progress: float = 0.0             # 0..1 fraction of minimum swipe distance
     triggered: bool = False           # True only on the trigger frame
-    trigger_type: str = ""            # "Index Swipe RIGHT", "5-Finger Gather", etc.
+    trigger_type: str = ""            # "Index Swipe RIGHT", "Swipe LEFT", etc.
     cooldown_remaining: float = 0.0   # seconds until next switch allowed
 
 
@@ -85,8 +77,7 @@ class WindowSwitchDetector:
     """
     Detects window switching gestures:
       1. Index finger only + horizontal swipe → Alt+Tab / Alt+Shift+Tab
-      2. Five fingers coming together (5-Finger Gather) → Alt+Tab
-      3. Horizontal swipe while pinching/gathered → Alt+Tab or Alt+Shift+Tab
+      2. Horizontal swipe while pinching → Alt+Tab or Alt+Shift+Tab
 
     One instance per session. Feed it every frame's HandData + pinch state.
     """
@@ -96,16 +87,12 @@ class WindowSwitchDetector:
         self._samples: Deque[Tuple[float, np.ndarray]] = deque()
         self._cooldown_until: float = 0.0
         self._last_direction: SwipeDirection = SwipeDirection.NONE
-        self._gather_since: Optional[float] = None
-        self._gather_latched: bool = False
         self._index_confirm_count: int = 0
         self._index_lost_since: Optional[float] = None
 
     def reset(self) -> None:
         self._samples.clear()
         self._last_direction = SwipeDirection.NONE
-        self._gather_since = None
-        self._gather_latched = False
         self._index_confirm_count = 0
         self._index_lost_since = None
 
@@ -127,31 +114,9 @@ class WindowSwitchDetector:
         in_cooldown = now < self._cooldown_until
         cooldown_rem = max(0.0, self._cooldown_until - now)
 
-        # 1. Check 5-finger gather
-        is_five_finger = False
-        centroid = None
-        if cfg.five_finger_gather_enabled and hand.detected:
-            is_five_finger, _, centroid = detect_five_finger_gather(
-                hand,
-                start_threshold=cfg.five_finger_gather_start,
-                release_threshold=cfg.five_finger_gather_release,
-                currently_latched=self._gather_latched,
-            )
-
-        gather_progress = 0.0
-        if is_five_finger:
-            if self._gather_since is None:
-                self._gather_since = now
-            hold_time = max(1e-4, cfg.five_finger_gather_hold_time)
-            gather_progress = min(1.0, (now - self._gather_since) / hold_time)
-        else:
-            self._gather_since = None
-            self._gather_latched = False
-
-        # 2. Check Index-Finger-Only pose (with multi-frame confirmation & flicker grace)
+        # 1. Check Index-Finger-Only pose (with multi-frame confirmation & flicker grace)
         raw_index_only = (
             hand.detected
-            and not is_five_finger
             and not pinch_active
             and is_index_only_pose(hand)
         )
@@ -178,18 +143,14 @@ class WindowSwitchDetector:
 
         # Active modes for horizontal swipe tracking:
         #   - Index finger only (confirmed)
-        #   - 5-finger gather
         #   - Thumb-index pinch
-        active_for_switch = index_only_confirmed or is_five_finger or pinch_active
+        active_for_switch = index_only_confirmed or pinch_active
 
         if not (hand.detected and active_for_switch):
             self._samples.clear()
             return WindowSwitchResult(
                 pinch_active=pinch_active,
                 index_only_active=index_only_confirmed,
-                five_finger_active=is_five_finger,
-                gather_progress=gather_progress,
-                gather_centroid=centroid,
                 cooldown_remaining=cooldown_rem,
             )
 
@@ -200,17 +161,12 @@ class WindowSwitchDetector:
             return WindowSwitchResult(
                 pinch_active=pinch_active,
                 index_only_active=index_only_confirmed,
-                five_finger_active=is_five_finger,
-                gather_progress=gather_progress,
-                gather_centroid=centroid,
                 cooldown_remaining=cooldown_rem,
             )
 
-        # Pick tracking point: index tip for index-only, centroid for 5F, else pinch midpoint
+        # Pick tracking point: index tip for index-only, else pinch midpoint
         if index_only_confirmed:
             sample_point = hand.index_tip.copy() if raw_index_only else None
-        elif is_five_finger and centroid is not None:
-            sample_point = centroid
         else:
             sample_point = hand.midpoint.copy()
 
@@ -277,36 +233,19 @@ class WindowSwitchDetector:
         triggered = False
         trigger_type = ""
 
-        # Case A: Horizontal swipe triggered (Index-only, 5-finger, or pinch)
         if swipe_triggered:
             triggered = True
             mode_label = "Index Swipe" if index_only_confirmed else "Swipe"
             trigger_type = f"{mode_label} {direction.value}"
             self._cooldown_until = now + cfg.window_switch_cooldown
             self._last_direction = direction
-            self._gather_latched = is_five_finger
             self._samples.clear()
             log.info("Window switch: %s", trigger_type)
-            _perform_window_switch(direction)
-
-        # Case B: 5-finger gather held long enough without swiping
-        elif is_five_finger and not self._gather_latched and gather_progress >= 1.0:
-            triggered = True
-            trigger_type = "5-Finger Gather"
-            direction = SwipeDirection.RIGHT
-            self._cooldown_until = now + cfg.window_switch_cooldown
-            self._last_direction = direction
-            self._gather_latched = True
-            self._samples.clear()
-            log.info("Window switch: 5-finger gather confirmed → next window")
             _perform_window_switch(direction)
 
         return WindowSwitchResult(
             pinch_active=pinch_active,
             index_only_active=index_only_confirmed,
-            five_finger_active=is_five_finger,
-            gather_progress=gather_progress,
-            gather_centroid=centroid,
             swiping=len(self._samples) >= MIN_SWIPE_SAMPLES and swipe_progress > 0.05,
             direction=direction,
             progress=swipe_progress,
